@@ -22,7 +22,7 @@
 
 ## 真实测试环境（已验证范围）
 
-- iPhone 15 Pro，iOS 27
+- iPhone 15 Pro，iOS 27.3
 - Ubuntu 24.04 VPS，1 核 1GB（洛杉矶）
 - 手机与 VPS 同一 Tailscale 网络，手机连 Wi-Fi
 
