@@ -15,13 +15,21 @@ curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up
 
 ## 2. 首次配对（只需一次）
 
-1. iPhone 插线连接一台电脑（Windows/macOS），完成信任与配对，生成 Remote Pairing 配对文件 `rp-pairing.plist`。
-2. 将配对文件迁移到 VPS：`/var/lib/iphone-control/rp-pairing.plist`，权限 `0600`。
+配对文件路径由 `ICTL_RP_PAIRING_FILE` 指定，默认 `/var/lib/iphone-control/rp-pairing.plist`（代码 `crates/ictl-device/src/rp.rs`）。两条真实路径：
+
+**路径 A：daemon 首次接触自动 Pair-Setup（代码实现）**
+无配对文件时 daemon 首次连接手机会运行 Pair-Setup，手机弹出同意请求（`awaitingUserConsent`，PIN `000000`），用户在手机上同意后 daemon 生成并以 0600 写入配对文件，固定对端身份；之后只走 Pair-Verify，失败不回退重新配对。前提：手机与 VPS 已在同一 tailnet、手机连 Wi-Fi、`ICTL_DIRECT_IP` 已设置（见第 6 节），Pair-Setup 等待同意超时 180 秒。
+
+**路径 B：Windows 插线配对后迁移（本项目生产实际流程）**
+1. iPhone 插线连接 Windows 电脑，完成信任配对，用配对工具生成 Remote Pairing 文件（生产环境用的是自备 `iph.exe` 生成的 `.rppair`；**该工具不在本仓库内**，命令无法在此给出，不编造）。
+2. 将文件迁移到 VPS 并改名就位：
 
 ```bash
 sudo install -d -m700 /var/lib/iphone-control
 sudo install -m600 rp-pairing.plist /var/lib/iphone-control/rp-pairing.plist
 ```
+
+注意：迁移文件带 `alt_irk` 但无固定对端身份时，代码按「已配对」处理，首次 Pair-Verify 学到的对端标识/公钥会原子写回固定，之后严格验签。完全无身份且非迁移文件时拒绝学习信任（非 TOFU）。
 
 配对文件含设备信任材料，**绝不提交到 Git**（.gitignore 已覆盖 `*pairing*.plist`）。
 
@@ -47,21 +55,39 @@ cd muse-iphone-control-cloud
 
 ## 6. systemd 服务
 
-示例 unit 见 `deploy/iphone-control.service`，HEVC 开关 drop-in 见 `deploy/hevc.conf.example`：
+生产实际模型：daemon 以 **root 的 systemd --user 服务**运行（低权限隔离未完成，见 SECURITY.md）。以下命令以 root 登录 VPS 执行；普通用户部署需把配对文件路径与权限相应调整，未实测。
 
 ```bash
+# 1. 主 service（unit 内 ExecStart=/usr/bin/iphone-control daemon，
+#    EnvironmentFile=-%h/.config/iphone-control/env，- 表示文件不存在不报错）
+mkdir -p ~/.config/systemd/user
+cp deploy/iphone-control.service ~/.config/systemd/user/iphone-control.service
+
+# 2. 环境变量文件（脱敏示例 examples/env.example，替换 100.x.x.x 与 UDID）
+mkdir -p ~/.config/iphone-control
+cp examples/env.example ~/.config/iphone-control/env
+chmod 600 ~/.config/iphone-control/env
+# 编辑 ~/.config/iphone-control/env 填真实值，切勿提交到 Git
+
+# 3. HEVC 开关 drop-in（可选，见第 7 节）
 mkdir -p ~/.config/systemd/user/iphone-control.service.d
 cp deploy/hevc.conf.example ~/.config/systemd/user/iphone-control.service.d/hevc.conf
+# 编辑 hevc.conf 填真实 ICTL_DIRECT_IP / ICTL_EXPECTED_UDID
+
+# 4. 配对文件权限（见第 2 节）
+sudo install -d -m700 /var/lib/iphone-control
+# /var/lib/iphone-control/rp-pairing.plist 须为 0600
+
+# 5. 启用与开机自启
 systemctl --user daemon-reload
 systemctl --user enable --now iphone-control
 sudo loginctl enable-linger "$USER"   # 开机自启、无需登录
+systemctl --user status iphone-control  # 验证
 ```
-
-环境变量示例见 `examples/env.example`（脱敏，替换 100.x.x.x 与 UDID）。
 
 ## 7. HEVC 截图与 PNG 回退
 
-`ICTL_LATEST_FRAME=1` 启用 HEVC 关键帧截图（默认关）：截图时请求新关键帧、等待帧更新、本地离线解码（半尺寸）。解码失败自动回退 PNG。生产实测 2.5–3 秒、图约 58 KB；PNG 原路径十几秒。异常时删除 drop-in 并重启即回退：
+`ICTL_LATEST_FRAME=1` 启用 HEVC 关键帧截图（默认关）：截图时请求新关键帧、等待帧更新、本地离线解码（半尺寸）。解码失败自动回退 PNG。数据来源：隔离测试（独立 data-dir/socket、候选 binary）压等待后 2.09–3.16 秒、图约 73 KB，加请求新关键帧后稳定 2.5–3 秒、图约 58 KB；部署生产并开启开关后，稳定连接下多次实测约 2.5–3 秒（隧道重连时出现过 8–11 秒）。PNG 原路径十几秒。样本量有限，非性能保证。异常时删除 drop-in 并重启即回退：
 
 ```bash
 rm ~/.config/systemd/user/iphone-control.service.d/hevc.conf
@@ -93,5 +119,10 @@ sudo install -m755 /usr/bin/iphone-control.bak /usr/bin/iphone-control
 systemctl --user restart iphone-control
 # 卸载
 systemctl --user disable --now iphone-control
+rm ~/.config/systemd/user/iphone-control.service
+rm -rf ~/.config/systemd/user/iphone-control.service.d
+systemctl --user daemon-reload
 sudo rm /usr/bin/iphone-control
+# 配对文件与环境变量含敏感材料，按需手动删除：
+# sudo rm -rf /var/lib/iphone-control ~/.config/iphone-control
 ```

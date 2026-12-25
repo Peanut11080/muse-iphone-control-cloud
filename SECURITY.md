@@ -20,7 +20,7 @@ iphone-control is, by design, a remote control for a phone. Anyone who can talk 
 | Lock-screen passcodes | `secrets/passcodes/<UDID>` in the data directory (0600), one file per device, **plain text**, only if you ran `passcode set`. A `secrets/passcode` file from an older version is moved to the device's file when exactly one device is connected, and stays where it is until then | Whoever can read the data directory |
 | Notification credentials (Bark key, Telegram token) | `~/.config/iphone-control/env` (mode 0600) | Whoever can read that file |
 
-The data directory is `~/.local/share/iphone-control`. Everything runs as your regular user; `install.sh` refuses to run as root.
+The data directory is `~/.local/share/iphone-control`. **Upstream model:** everything runs as your regular user (the upstream installer refuses to run as root). **This project's actual cloud deployment differs — see the last section.**
 
 ## Design choices that limit exposure
 
@@ -54,6 +54,12 @@ The data directory is `~/.local/share/iphone-control`. Everything runs as your r
 - The Developer Disk Image is downloaded at runtime from a community-maintained mirror (the same source pymobiledevice3 uses) unless you set `ICTL_DDI_URL` or `ICTL_DDI_DIR`. The phone verifies Apple's signature through personalization (TSS), so a tampered image will not mount.
 - The unsigned WebDriverAgent comes from Appium's official release (pinned version, sha256-checked) and is signed locally with your Apple ID.
 
-## 本项目安全模型
+## 本项目安全模型（与上游的区别）
 
-三层独立：设备层 LTPK Pair-Verify 严格认证；网络层 Tailscale ACL；MCP 接口层无独立 endpoint 认证（Muse 经 SSH 运行 `iphone-control mcp --local` stdio，安全等于 SSH+tailnet）。敏感操作人工确认是对话约定，非 daemon 代码强制。daemon 当前以 root 运行。切勿提交配对文件/密钥/真实 IP/UDID，切勿将控制接口暴露公网。
+上文资产表与设计选择描述的是**上游 iphone-control 的本地部署模型**（普通用户运行、USB/usbmuxd、数据目录在用户 home）。本项目实际生产部署不同，冲突处以本节为准：
+
+- **运行用户**：daemon 以 **root 的 systemd --user 服务**运行（`systemctl --user` + Linger 开机自启），不是普通用户。低权限隔离未完成；root 账号被攻破等于手机被完全控制。这是已知取舍，不是推荐配置。
+- **配对材料**：`/var/lib/iphone-control/rp-pairing.plist`（0600，root 所有），不是上文的系统 lockdown 目录。
+- **三层认证独立**：设备层 LTPK Pair-Verify 严格认证；网络层 Tailscale ACL；MCP 接口层无独立 endpoint 认证（Muse 经 SSH 运行 `iphone-control mcp --local` stdio，安全等于 SSH+tailnet）。设备 Pair-Verify 不等于 MCP 接口认证。
+- **敏感操作**人工确认是对话约定，非 daemon 代码强制。
+- 切勿提交配对文件/密钥/真实 IP/UDID，切勿将控制接口暴露公网。

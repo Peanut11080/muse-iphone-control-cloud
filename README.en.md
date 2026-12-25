@@ -6,6 +6,15 @@
 
 Adapted from the open-source [iphone-control](https://github.com/Derrors/iphone-control) (0.5.3): the control daemon runs on an always-on VPS, reaches the iPhone over a Tailscale private network, and Muse calls it via MCP. No always-on personal computer, no extra hardware, no developer-signing renewal.
 
+## Core differences
+
+| | This project | Traditional local/WDA setups |
+|---|---|---|
+| Control service | Always-on cloud VPS | Local computer left running |
+| Network | Tailscale private network | LAN/USB |
+| Authentication | Strict LTPK Pair-Verify | Varies |
+| Screenshots | HEVC keyframes, ~2.5–3 s | PNG, 10+ s |
+
 ## First pairing vs daily use
 
 - **First pairing**: connect the iPhone by cable to a computer once, generate the pairing file, migrate it to the VPS (see deployment doc).
@@ -23,7 +32,7 @@ Anything beyond this is unverified.
 
 | Metric | Value | Notes |
 |---|---|---|
-| HEVC screenshot | ~2.5–3 s, ~58 KB image | repeated production measurements, stable link |
+| HEVC screenshot | ~2.5–3 s, ~58 KB image | repeated production measurements on a stable link; isolated tests 2.09–3.16 s |
 | Original PNG screenshot | 10+ s | full-screen PNG 4.24–7.18 MB |
 | list_elements | 10.75 s | single production measurement, still slow |
 | tap | 5.35 s | single production measurement incl. tunnel RTT |
@@ -38,6 +47,10 @@ Tunnel reconnects add significant latency. Small sample; no general performance 
 3. **MCP layer**: **no independent MCP endpoint authentication**. Muse SSHes into the VPS and runs `iphone-control mcp --local` (stdio); the daemon uses a local socket. MCP-layer security equals SSH + tailnet security.
 
 Human confirmation for sensitive actions (send/pay/delete) is a Muse-side conversational convention, **not enforced by daemon code**. The daemon currently runs as root; least-privilege isolation is not done. Never expose the control interface publicly; never commit pairing files, keys, real IPs, or UDIDs.
+
+## Cost
+
+A low-spec VPS suffices (verified: 1 core / 1 GB), roughly RMB 100+ per year; Tailscale free tier works; no extra hardware. Actual prices vary by provider and region.
 
 ## Quick start
 
@@ -55,7 +68,6 @@ cd muse-iphone-control-cloud
 - Accessibility operations (list_elements) are still slow.
 - First-hop port fixed at 49152; dynamic port rotation unsolved.
 - Runs as root; lock-screen duration untested; no lock-screen/Face ID bypass.
-- HEVC code still contains diagnostic logging pending cleanup.
 
 ## Attribution
 
