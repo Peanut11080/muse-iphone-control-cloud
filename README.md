@@ -1,5 +1,4 @@
 # muse-iphone-control-cloud
-# muse-iphone-control-cloud
 
 **让 Muse AI 通过云服务器远程控制 iPhone。电脑关机也能用。**
 
