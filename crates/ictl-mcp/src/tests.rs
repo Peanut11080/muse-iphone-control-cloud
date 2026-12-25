@@ -1,0 +1,1234 @@
+use super::*;
+
+fn args(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap()
+}
+
+#[test]
+fn list_devices_keeps_old_output_unless_links_are_requested() {
+    for (input, links) in [(json!({}), false), (json!({"links": true}), true), (json!({"links": false}), false)] {
+        assert_eq!(to_request("iphone_list_devices", &args(input)).unwrap(), Request::ListDevices { links });
+    }
+}
+
+#[tokio::test]
+async fn a_batch_pins_actions_and_readbacks_across_a_wait() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let run = || {
+        let args = json!({"then":"screenshot","steps":[{"tool":"iphone_press_button","button":"home"},
+            {"tool":"wait","seconds":0.01},{"tool":"iphone_tap","x":1,"y":2},{"tool":"iphone_type_text","text":"unexpected"}]});
+        server.call_tool_inner(
+            CallToolRequestParams::new("iphone_batch").with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+    let daemon = async {
+        // The first daemon can't guarantee endpoint admission: zero steps must reach it.
+        for op in ["old_daemon", "daemon", "press_button", "tap", "settle", "screenshot"] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let response = if req["op"] == "daemon" {
+                assert!(matches!(op, "old_daemon" | "daemon"), "{req}");
+                let mut snapshot = json!({"device":{"udid":"A"}});
+                if op == "daemon" {
+                    snapshot["endpoint_id"] = "first".into();
+                }
+                Response::text(snapshot.to_string())
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                assert_eq!(req["endpoint"], "first");
+                assert_eq!(req["request"]["op"], op);
+                assert_eq!(req[protocol::EXPECT_UDID], "A");
+                if op == "press_button" { Response::text("home") } else { Response::error("changed endpoint") }
+            };
+            peer.write_all(format!("{}\n", json!(response)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        for _ in 0..2 {
+            let CallToolResponse::Complete(result) = run().await.unwrap() else { panic!() };
+            assert_eq!(result.is_error, Some(true));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_single_task_or_standalone_action_keeps_its_attachment_through_readback() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |name, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let tap = json!({"x":1,"y":2,"then":"elements"});
+    let actions = async {
+        for _ in 0..3 {
+            let refused = call("iphone_tap", tap.clone()).await;
+            assert_eq!(refused.is_error, Some(true));
+            let data = refused.structured_content.unwrap();
+            assert_eq!(data["delivery"], "not_sent");
+            assert_eq!(data["stage"], "preflight");
+        }
+        let tapped = protocol::as_task(Some("token".into()), Some(42), call("iphone_tap", tap)).await;
+        let data = tapped.structured_content.unwrap();
+        assert_eq!(data["delivery"], "sent");
+        assert_eq!(data["stage"], "readback");
+        assert_eq!(data["readback"], json!({"settle":"failed","screen":"failed"}));
+        call("iphone_press_button", json!({"button":"home","then":"screenshot"})).await;
+        call("iphone_open_url", json!({"url":"https://example.com"})).await;
+    };
+    let daemon = async {
+        let snapshot = |fields: Value| {
+            let mut fields = fields;
+            fields["device"] = json!({"udid":"A"});
+            Response::text(fields.to_string())
+        };
+        let ready = || snapshot(json!({"endpoint_id":"usb:1"}));
+        let changed = || Response::error("connection changed");
+        for (op, in_task, reply) in [
+            ("daemon", false, snapshot(json!({"endpoint_id":null}))),
+            ("daemon", false, snapshot(json!({"handoff":"wifi"}))),
+            ("daemon", false, snapshot(json!({"connection_issue":"asleep"}))),
+            ("daemon", true, ready()),
+            ("tap", true, Response::text("Tapped")),
+            ("settle", true, changed()),
+            ("list_elements", true, changed()),
+            ("daemon", false, ready()),
+            ("press_button", false, Response::text("Home")),
+            ("settle", false, changed()),
+            ("screenshot", false, changed()),
+            ("daemon", false, ready()),
+            ("open_url", false, Response::text("Opened")),
+            ("alert_check", false, changed()),
+        ] {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if in_task {
+                assert_eq!(req[protocol::TASK], "token");
+                assert_eq!(req[protocol::TASK_STEP], 42);
+            } else {
+                assert!(req.get(protocol::TASK).is_none());
+            }
+            if op == "daemon" {
+                assert_eq!(req["op"], op, "only a snapshot may reach an unavailable attachment");
+            } else {
+                assert_eq!(req["op"], protocol::ON_ENDPOINT);
+                assert_eq!(req["endpoint"], "usb:1");
+                assert_eq!(req[protocol::EXPECT_UDID], "A");
+                assert_eq!(req["request"]["op"], op);
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, actions) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn input_delivery_is_independent_of_field_and_screen_readback() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |name, args: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let tap = json!({"x": 1, "y": 2});
+    let unavailable = call("iphone_tap", tap.clone()).await;
+    let data = unavailable.structured_content.unwrap();
+    assert_eq!(data["delivery"], "not_sent");
+    assert_eq!(data["stage"], "connect");
+
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let exchanges = [
+        ("tap", None), // request reached daemon, reply lost
+        ("tap", Some(Response::text("Tapped"))),
+        ("settle", Some(Response::text("Settled"))),
+        ("screenshot", Some(Response::error("controlled device changed to phone-B"))),
+        ("tap", Some(Response::text("Tapped"))),
+        ("settle", Some(Response::error("lost settle"))),
+        (
+            "list_elements",
+            Some(Response::text_data(
+                "items",
+                Default::default(),
+                Some(protocol::Data::Elements {
+                    elements: vec![],
+                    matched_count: Some(3),
+                    truncated: Some(true),
+                    incomplete: None,
+                    incomplete_reason: None,
+                }),
+            )),
+        ),
+        (
+            "type_text",
+            Some(Response::text_with("Typed", protocol::Outcome { field_verified: Some(false), ..Default::default() })),
+        ),
+        ("alert_check", Some(Response::text(""))),
+        ("type_text", Some(Response::error("field mismatch").with_failure(Delivery::Sent, FailureStage::Readback))),
+        (
+            "tap_element",
+            Some(Response::text_with("No match", protocol::Outcome { tapped_nothing: true, ..Default::default() })),
+        ),
+        ("alert_check", Some(Response::text(""))),
+    ];
+    let daemon = async {
+        let mut first_snapshot = true;
+        for (op, reply) in exchanges {
+            let mut peer = loop {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["op"] == "daemon" {
+                    // Old daemon snapshot: only the controlled device's UDID is needed.
+                    let snapshot = if std::mem::take(&mut first_snapshot) {
+                        Response::text(r#"{"device":null}"#)
+                    } else {
+                        Response::text(r#"{"device":{"udid":"phone-A"}}"#)
+                    };
+                    peer.write_all(format!("{}\n", json!(snapshot)).as_bytes()).await.unwrap();
+                    continue;
+                }
+                assert_eq!(request["op"], op);
+                assert_eq!(request[protocol::EXPECT_UDID], "phone-A", "{request}");
+                break peer;
+            };
+            if let Some(reply) = reply {
+                peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+            }
+        }
+    };
+    let actions = async {
+        let missing = call("iphone_tap", tap.clone()).await;
+        let data = missing.structured_content.unwrap();
+        assert_eq!(data["delivery"], "not_sent");
+        assert_eq!(data["stage"], "preflight");
+
+        let lost = call("iphone_tap", tap).await;
+        assert_eq!(lost.is_error, Some(true));
+        let data = lost.structured_content.unwrap();
+        assert_eq!(data["delivery"], "unknown");
+        assert_eq!(data["stage"], "reply");
+
+        let tapped = call("iphone_tap", json!({"x":1,"y":2,"then":"screenshot"})).await;
+        assert_ne!(tapped.is_error, Some(true));
+        let data = tapped.structured_content.unwrap();
+        assert_eq!(data["delivery"], "sent");
+        assert_eq!(data["stage"], "readback");
+        assert_eq!(data["readback"], json!({"settle":"ok", "screen":"failed"}));
+
+        let listed = call("iphone_tap", json!({"x":1,"y":2,"then":"elements"})).await;
+        assert_ne!(listed.is_error, Some(true));
+        let data = listed.structured_content.unwrap();
+        assert_eq!(data["delivery"], "sent");
+        assert_eq!(data["readback"], json!({"settle":"failed", "screen":"ok"}));
+        assert_eq!(data["matched_count"], 3);
+        assert_eq!(data["truncated"], true);
+
+        let text = json!({"text":"x"});
+        let typed = call("iphone_type_text", text.clone()).await.structured_content.unwrap();
+        assert_eq!(typed["delivery"], "sent");
+        assert_eq!(typed["readback"]["field"], "unverified");
+        let mismatch = call("iphone_type_text", text.clone()).await;
+        assert_eq!(mismatch.is_error, Some(true));
+        let data = mismatch.structured_content.unwrap();
+        assert_eq!(data["delivery"], "sent");
+        assert_eq!(data["readback"]["field"], "failed");
+
+        let missed = call("iphone_tap_element", text).await;
+        assert_ne!(missed.is_error, Some(true));
+        assert_eq!(missed.structured_content.unwrap()["delivery"], "not_sent");
+    };
+    tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(daemon, actions) }).await.unwrap();
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\u{3000}'..='\u{303f}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'))
+}
+
+/// With IPHONE_CONTROL_LANG=en nothing the agent reads up front is Chinese: instructions, tool
+/// descriptions, titles and parameter docs (only examples of Chinese input may stay)
+#[test]
+fn delivery_hints_do_not_repeat_punctuation_or_existing_screen_guidance() {
+    ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+        let mut message = "Focus changed. Inspect the screen.".to_owned();
+        add_delivery_hint(&mut message, Delivery::Sent);
+        assert_eq!(message, "Focus changed. Inspect the screen. Input was sent.");
+    });
+    ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        let mut message = "请求超时，请先截图确认。".to_owned();
+        add_delivery_hint(&mut message, Delivery::Unknown);
+        assert_eq!(message, "请求超时，请先截图确认。输入可能已送达。");
+    });
+}
+
+#[test]
+fn english_tool_definitions_have_no_chinese() {
+    use ictl_l10n::{Lang, with_lang};
+    with_lang(Lang::En, || {
+        assert!(!has_cjk(instructions()), "{}", instructions());
+        for t in tools_with(true) {
+            let json = serde_json::to_string(&t).unwrap();
+            assert!(!has_cjk(&json), "{}: {json}", t.name);
+        }
+    });
+    with_lang(Lang::Zh, || assert!(has_cjk(instructions())));
+}
+
+/// scroll 是可选的：不给就和以前一样只看当前屏幕；方向只认 down / up，次数 1 到上限
+#[test]
+fn tap_element_scroll_search_is_optional_and_checked() {
+    let req = |v: Value| to_request("iphone_tap_element", &args(v));
+    let plain = req(json!({"text": "隐私"})).unwrap();
+    assert_eq!(
+        plain,
+        Request::TapElement {
+            text: "隐私".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: None,
+            selector: protocol::ElementSelector::default(),
+        }
+    );
+    let down = req(json!({"text": "隐私", "scroll": "down"})).unwrap();
+    let s = |down, max| Some(protocol::ScrollSearch { down, max });
+    assert_eq!(
+        down,
+        Request::TapElement {
+            text: "隐私".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: s(true, 8),
+            selector: protocol::ElementSelector::default(),
+        }
+    );
+    let up = req(json!({"text": "隐私", "scroll": "up", "max_scrolls": 3})).unwrap();
+    assert_eq!(
+        up,
+        Request::TapElement {
+            text: "隐私".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: s(false, 3),
+            selector: protocol::ElementSelector::default(),
+        }
+    );
+    let filtered = req(json!({"text": "搜索", "kind": "Button", "id": "search.go", "match": "exact"})).unwrap();
+    assert_eq!(
+        filtered,
+        Request::TapElement {
+            text: "搜索".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: None,
+            selector: protocol::ElementSelector {
+                kind: Some("Button".into()),
+                id: Some("search.go".into()),
+                mode: protocol::MatchMode::Exact,
+            },
+        }
+    );
+    assert!(req(json!({"text": "x", "match": "regex"})).is_err());
+    for bad in [
+        json!({"text": "x", "scroll": "left"}),
+        json!({"text": "x", "scroll": "down", "max_scrolls": 0}),
+        json!({"text": "x", "scroll": "down", "max_scrolls": 16}),
+        json!({"text": "x", "scroll": true}),
+    ] {
+        assert!(req(bad).is_err());
+    }
+    // reused in a batch, the scroll search stays
+    let steps = batch_steps(&args(
+        json!({"reuse_elements": true, "steps": [{"tool": "iphone_tap_element", "text": "x", "scroll": "down"}]}),
+    ));
+    assert!(matches!(&steps.unwrap()[0], Step::Request { req: Request::TapElement { scroll: Some(_), .. }, .. }));
+}
+
+/// hold defaults to 0 (a plain swipe, same request as before) and is passed through when given
+#[test]
+fn swipe_hold_defaults_to_zero() {
+    let plain = to_request("iphone_swipe", &args(json!({"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}))).unwrap();
+    assert_eq!(plain, Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 });
+    let held = json!({"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "seconds": 0.7, "hold": 0.6});
+    let held = to_request("iphone_swipe", &args(held)).unwrap();
+    assert_eq!(held, Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.7, hold: 0.6 });
+    assert!(
+        to_request("iphone_swipe", &args(json!({"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "hold": "x"})))
+            .is_err()
+    );
+}
+
+/// one_gesture 把全是坐标点击的批量并成一个 TapSequence；混了别的步骤就报错，一步都不执行
+#[test]
+fn one_gesture_turns_taps_into_one_sequence() {
+    let steps = batch_steps(&args(json!({"one_gesture": true, "steps": [
+        {"tool": "iphone_tap", "x": 60, "y": 548},
+        {"tool": "iphone_tap", "x": 23, "y": 548.5}
+    ]})));
+    let req = Request::TapSequence { points: vec![(60.0, 548.0), (23.0, 548.5)] };
+    assert_eq!(steps, Ok(vec![Step::Request { tool: "iphone_tap".into(), req }]));
+    for other in [
+        json!({"tool": "iphone_tap_element", "text": "1"}),
+        json!({"tool": "wait", "seconds": 0.1}),
+        json!({"tool": "iphone_type_text", "text": "1"}),
+    ] {
+        let steps = json!({"one_gesture": true, "steps": [{"tool": "iphone_tap", "x": 1, "y": 2}, other]});
+        assert!(batch_steps(&args(steps)).is_err());
+    }
+    // without it a batch of taps stays step by step
+    let steps = batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}]}))).unwrap();
+    assert_eq!(
+        steps,
+        vec![Step::Request { tool: "iphone_tap".into(), req: Request::Tap { x: 1.0, y: 2.0, count: 1 } }]
+    );
+    // a step's count can't go into one gesture: an error, not one tap
+    let steps = json!({"one_gesture": true, "steps": [{"tool": "iphone_tap", "x": 1, "y": 2, "count": 2}]});
+    assert!(batch_steps(&args(steps)).is_err());
+}
+
+/// iphone_tap 不带 count 是点一下；count 要是 1 到 MAX_TAP_COUNT 的整数，给错了报错、不点，不悄悄改成 1
+#[test]
+fn tap_count_defaults_to_one_and_rejects_out_of_range() {
+    let tap = |v: Value| to_request("iphone_tap", &args(v));
+    assert_eq!(tap(json!({"x": 1, "y": 2})), Ok(Request::Tap { x: 1.0, y: 2.0, count: 1 }));
+    assert_eq!(tap(json!({"x": 1, "y": 2, "count": 5})), Ok(Request::Tap { x: 1.0, y: 2.0, count: 5 }));
+    for bad in [json!(0), json!(11), json!(2.5), json!(-1), json!("two")] {
+        assert!(tap(json!({"x": 1, "y": 2, "count": bad})).is_err(), "{bad}");
+    }
+    // a batch step takes it too
+    let steps = batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2, "count": 2}]})));
+    let req = Request::Tap { x: 1.0, y: 2.0, count: 2 };
+    assert_eq!(steps, Ok(vec![Step::Request { tool: "iphone_tap".into(), req }]));
+}
+
+#[test]
+fn scroll_collection_is_bounded_and_changes_the_viewport() {
+    let req = |v| {
+        let args = args(v);
+        check_args("iphone_scroll_collect", &args, &[], true)?;
+        to_request("iphone_scroll_collect", &args)
+    };
+    let r = req(json!({"scroll": "up", "max_scrolls": 1, "filter": "Cell", "until": "General", "limit": 3})).unwrap();
+    assert_eq!(
+        r,
+        Request::ScrollCollect(protocol::ScrollCollect {
+            down: false,
+            max_scrolls: 1,
+            filter: "Cell".into(),
+            until: "General".into(),
+            limit: 3,
+            x: None,
+        })
+    );
+    // an iPad split view's sidebar
+    let Request::ScrollCollect(scan) = req(json!({"x": 160})).unwrap() else { panic!() };
+    assert_eq!(scan.x, Some(160.0));
+    assert!(r.is_device_action());
+    assert!(req(json!({})).is_ok());
+    for bad in [
+        json!({"scroll":"left"}),
+        json!({"max_scrolls":0}),
+        json!({"max_scrolls":16}),
+        json!({"limit":0}),
+        json!({"limit":151}),
+        json!({"limit":2.5}),
+        json!({"x":-1}),
+        json!({"x":"sidebar"}),
+        json!({"max_scroll":2}),
+    ] {
+        assert!(req(bad.clone()).is_err(), "{bad}");
+    }
+    let result = to_result(Response::text_data(
+        "row limit reached",
+        Default::default(),
+        Some(protocol::Data::ScrollCollection {
+            stop_reason: protocol::ScrollStop::Limit,
+            scrolls: 2,
+            rows: vec![protocol::ScrollRow {
+                kind: "Cell".into(),
+                label: "One".into(),
+                name: "".into(),
+                value: "".into(),
+            }],
+            matched: None,
+        }),
+    ));
+    let data = result.structured_content.unwrap();
+    assert_eq!(data["stop_reason"], "limit");
+    assert_eq!(data["rows"][0]["label"], "One");
+    assert!(data["matched"].is_null());
+}
+
+#[test]
+fn alert_check_after_actions_but_not_buttons_or_reads() {
+    assert!(wants_alert_check(&Request::Swipe { from: (0.0, 0.0), to: (1.0, 1.0), seconds: 0.3, hold: 0.0 }));
+    assert!(wants_alert_check(&Request::LaunchApp { app: "微信".into() }));
+    assert!(!wants_alert_check(&Request::PressButton { button: "home".into() }));
+    assert!(!wants_alert_check(&Request::TerminateApp { app: "微信".into() }));
+    assert!(!wants_alert_check(&Request::Status));
+}
+
+#[test]
+fn toolkit_tools_plus_wait_for_batch_and_devices() {
+    let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
+    assert_eq!(names.len(), 18);
+    // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
+    let dev: Vec<_> = tools_with(true).iter().skip(18).map(|t| t.name.to_string()).collect();
+    assert_eq!(dev, DEV_TOOLS);
+    assert_eq!(tools_with(false).len(), 18);
+    for n in [
+        "iphone_status",
+        "iphone_screenshot",
+        "iphone_scroll_collect",
+        "iphone_tap_element",
+        "iphone_open_url",
+        "iphone_list_devices",
+        "iphone_select_device",
+    ] {
+        assert!(names.contains(&n.to_owned()), "{n}");
+    }
+    for t in tools_with(true).into_iter().filter(|t| t.name != "iphone_batch") {
+        let no_required = t.input_schema.get("required").unwrap().as_array().unwrap().is_empty();
+        assert_eq!(to_request(&t.name, &Map::new()).is_ok(), no_required, "{}", t.name);
+    }
+}
+
+/// 注解与工具实际行为一致：看界面的只读，改界面的不是；每个参数都有说明
+#[test]
+fn annotations_and_param_docs() {
+    for t in tools_with(true) {
+        let a = t.annotations.as_ref().unwrap_or_else(|| panic!("{} 没有注解", t.name));
+        assert!(a.title.is_some(), "{}", t.name);
+        let probe = || {
+            let props = t.input_schema["properties"].as_object().unwrap();
+            let mut m = Map::new();
+            for k in t.input_schema["required"].as_array().unwrap() {
+                let k = k.as_str().unwrap();
+                let v = match props[k]["type"].as_str() {
+                    Some("number") => json!(1),
+                    Some("array") => json!([{"tool": "wait", "seconds": 0}]),
+                    _ if k == "button" => json!("home"),
+                    _ => json!("x"),
+                };
+                m.insert(k.to_owned(), v);
+            }
+            m
+        };
+        let read_only = match to_request(&t.name, &probe()) {
+            Ok(r) => !r.is_device_action(),
+            Err(_) => false, // iphone_batch
+        };
+        assert_eq!(a.read_only_hint, Some(read_only), "{}", t.name);
+        for (k, v) in t.input_schema["properties"].as_object().unwrap() {
+            let d = v["description"].as_str().unwrap_or_default();
+            assert!(!d.is_empty(), "{}.{k} 缺少说明", t.name);
+        }
+    }
+}
+
+#[test]
+fn defaults_match_toolkit() {
+    assert_eq!(
+        to_request("iphone_list_elements", &Map::new()).unwrap(),
+        Request::ListElements { filter: String::new(), limit: 150, max_age_ms: 0, keep_locked: false }
+    );
+    assert_eq!(
+        to_request("iphone_swipe", &args(json!({"from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4}))).unwrap(),
+        Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 }
+    );
+    assert_eq!(
+        to_request("iphone_long_press", &args(json!({"x": 1, "y": 2}))).unwrap(),
+        Request::LongPress { x: 1.0, y: 2.0, seconds: 1.0 }
+    );
+    assert_eq!(
+        to_request("iphone_type_text", &args(json!({"text": "设置"}))).unwrap(),
+        Request::TypeText { text: "设置".into(), submit: false }
+    );
+}
+
+#[test]
+fn then_is_offered_on_actions_only() {
+    let has_then = |name: &str| {
+        let t = tools().into_iter().find(|t| t.name == name).unwrap();
+        t.input_schema["properties"].get("then").is_some()
+    };
+    for n in
+        ["iphone_tap", "iphone_tap_element", "iphone_swipe", "iphone_type_text", "iphone_launch_app", "iphone_batch"]
+    {
+        assert!(has_then(n), "{n}");
+    }
+    for n in ["iphone_status", "iphone_screenshot", "iphone_list_elements", "iphone_wait_for"] {
+        assert!(!has_then(n), "{n}");
+    }
+    let then = |v: Value| parse_then(&args(v)).map(|o| o.then);
+    assert_eq!(parse_then(&Map::new()).unwrap(), ThenOpts { then: Then::None, settle_ms: THEN_SETTLE_MS });
+    assert_eq!(then(json!({"then": "elements", "then_filter": "设置"})).unwrap(), Then::Elements("设置".into()));
+    assert_eq!(then(json!({"then": "screenshot"})).unwrap(), Then::Screenshot(None));
+    assert_eq!(
+        then(json!({"then": "screenshot", "then_region": [0, 295, 430, 460]})).unwrap(),
+        Then::Screenshot(Some((0.0, 295.0, 430.0, 460.0)))
+    );
+    assert!(then(json!({"then": "screenshot", "then_region": [0, 1, 2]})).is_err());
+    assert!(then(json!({"then": "screenshot", "then_region": [0, 1, 0, 5]})).is_err());
+    assert!(then(json!({"then": "video"})).is_err());
+    assert_eq!(parse_then(&args(json!({"then": "screenshot", "then_settle": 5}))).unwrap().settle_ms, 5000);
+    assert!(parse_then(&args(json!({"then_settle": 30}))).is_err());
+}
+
+/// #158: an argument the tool doesn't take is refused, not dropped (a wait for disappearance ran as a wait for
+/// appearance and answered at once)
+#[test]
+fn unknown_arguments_are_refused() {
+    // an argument from another version (here: misspelt) is refused and the tool's own are listed
+    let e = check_args("iphone_wait_for", &args(json!({"text": "飞行模式", "until": "disappeared"})), &[], true)
+        .unwrap_err();
+    assert!(e.contains("until") && e.contains("state") && e.contains("timeout"), "{e}");
+    assert!(check_args("iphone_wait_for", &args(json!({"text": "x", "state": "disappeared"})), &[], true).is_ok());
+    assert!(check_args("iphone_type_text", &args(json!({"text": "", "replace": true})), &[], true).is_ok());
+    // misspelt
+    assert!(check_args("iphone_type_text", &args(json!({"text": "a", "sumbit": true})), &[], true).is_err());
+    // every documented argument, then on an action, null for a default
+    assert!(
+        check_args(
+            "iphone_type_text",
+            &args(json!({"text": "a", "submit": true, "then": "elements",
+        "then_filter": "x", "then_settle": 1})),
+            &[],
+            true
+        )
+        .is_ok()
+    );
+    assert!(check_args("iphone_list_elements", &args(json!({"limit": null})), &[], true).is_ok());
+    // then only where the schema lists it
+    assert!(check_args("iphone_screenshot", &args(json!({"then": "elements"})), &[], true).is_err());
+    assert!(check_args("iphone_status", &args(json!({})), &[], true).is_ok());
+    assert!(check_args("iphone_batch", &args(json!({"steps": [], "then": "screenshot"})), &[], true).is_ok());
+    // developer tools and the confirm tool have their own; a tool this server doesn't know is left alone
+    assert!(check_args("iphone_web_eval", &args(json!({"expression": "1", "timeout": 2})), &[], true).is_ok());
+    assert!(check_args(task::CONFIRM_TOOL, &args(json!({"action": "a", "detail": "b", "x": 1})), &[], false).is_err());
+    assert!(check_args("no_such_tool", &args(json!({"x": 1})), &[], true).is_ok());
+}
+
+#[test]
+fn batch_steps_refuse_unknown_arguments() {
+    let bad = |step: Value| {
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || batch_steps(&args(json!({"steps": [step]}))).unwrap_err())
+    };
+    let e = bad(json!({"tool": "iphone_wait_for", "text": "x", "until": "disappeared"}));
+    assert!(e.contains("第 1 步") && e.contains("until"), "{e}");
+    // a step's then would be ignored (the batch's then applies): refused, not dropped
+    assert!(bad(json!({"tool": "iphone_tap", "x": 1, "y": 2, "then": "elements"})).contains("then"));
+    assert!(bad(json!({"tool": "wait", "seconds": 1, "secs": 2})).contains("secs"));
+}
+
+#[test]
+fn element_lists_declare_their_output_schema() {
+    let tools = standard_tools();
+    let declared: Vec<_> = tools.iter().filter(|t| t.output_schema.is_some()).map(|t| &*t.name).collect();
+    assert_eq!(declared, ["iphone_list_elements"]);
+    let schema = tools.iter().find(|t| t.name == "iphone_list_elements").and_then(|t| t.output_schema.clone());
+    assert_eq!(schema.unwrap()["required"], json!(["elements"]));
+}
+
+#[test]
+fn batch_steps_are_checked_before_anything_runs() {
+    let steps = batch_steps(&args(json!({"steps": [
+        {"tool": "iphone_tap_element", "text": "One"},
+        {"tool": "wait", "seconds": 0.5},
+        {"tool": "iphone_tap", "x": 1, "y": 2},
+        {"tool": "iphone_wait_for", "text": "完成", "timeout": 3}
+    ]})))
+    .unwrap();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(steps[1], Step::Wait(std::time::Duration::from_millis(500)));
+    assert_eq!(
+        steps[3],
+        Step::Request {
+            tool: "iphone_wait_for".into(),
+            req: Request::WaitFor {
+                text: "完成".into(),
+                timeout_ms: 3000,
+                selector: protocol::ElementSelector::default()
+            }
+        }
+    );
+    // 第 2 步参数错：一步都不执行，报出是第几步
+    let e = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+        batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}, {"tool": "iphone_tap", "x": 1}]})))
+            .unwrap_err()
+    });
+    assert!(e.contains("第 2 步"), "{e}");
+    // 看界面的工具、未知工具、批量套批量都不行
+    for bad in ["iphone_screenshot", "iphone_batch", "rm"] {
+        assert!(batch_steps(&args(json!({"steps": [{"tool": bad}]}))).is_err(), "{bad}");
+    }
+    assert!(batch_steps(&args(json!({"steps": [{"tool": "wait", "seconds": 9}]}))).is_err());
+    assert!(batch_steps(&args(json!({"steps": []}))).is_err());
+    let many: Vec<Value> = (0..21).map(|_| json!({"tool": "wait", "seconds": 0})).collect();
+    assert!(batch_steps(&args(json!({"steps": many}))).is_err());
+}
+
+#[test]
+fn reuse_elements_only_affects_tap_element_steps() {
+    let steps = |reuse: bool| {
+        batch_steps(&args(json!({"reuse_elements": reuse, "steps": [
+            {"tool": "iphone_tap_element", "text": "One"},
+            {"tool": "iphone_tap", "x": 1, "y": 2}
+        ]})))
+        .unwrap()
+    };
+    assert_eq!(
+        steps(true)[0],
+        Step::Request {
+            tool: "iphone_tap_element".into(),
+            req: Request::TapElement {
+                text: "One".into(),
+                index: 0,
+                max_age_ms: BATCH_REUSE_MS,
+                scroll: None,
+                selector: protocol::ElementSelector::default(),
+            }
+        }
+    );
+    assert!(matches!(&steps(false)[0], Step::Request { req: Request::TapElement { max_age_ms: 0, .. }, .. }));
+    assert_eq!(steps(true)[1], steps(false)[1]);
+}
+
+#[test]
+fn missed_tap_is_read_from_outcome() {
+    let missed = protocol::Outcome { tapped_nothing: true, ..Default::default() };
+    assert!(tap_missed(Some(missed)));
+    assert!(!tap_missed(Some(protocol::Outcome::default())));
+    assert!(!tap_missed(None));
+}
+
+#[test]
+fn wait_for_timeout_is_bounded() {
+    assert_eq!(
+        to_request("iphone_wait_for", &args(json!({"text": "x"}))).unwrap(),
+        Request::WaitFor { text: "x".into(), timeout_ms: 5000, selector: protocol::ElementSelector::default() }
+    );
+    assert_eq!(
+        to_request("iphone_wait_for", &args(json!({"text": "", "id": "spinner", "state": "disappeared"}))).unwrap(),
+        Request::WaitForDisappearance {
+            text: String::new(),
+            timeout_ms: 5000,
+            selector: protocol::ElementSelector { id: Some("spinner".into()), ..Default::default() },
+        }
+    );
+    assert!(to_request("iphone_wait_for", &args(json!({"text": "x", "timeout": 60}))).is_err());
+}
+
+#[test]
+fn text_replacement_is_forwarded_only_when_requested() {
+    let changed = to_request("iphone_type_text", &args(json!({"text": "蓝牙", "replace": true}))).unwrap();
+    assert_eq!(serde_json::to_value(changed).unwrap()["op"], "replace_text");
+    let default = to_request("iphone_type_text", &args(json!({"text": "蓝牙"}))).unwrap();
+    assert_eq!(serde_json::to_value(default).unwrap()["op"], "type_text");
+}
+
+#[test]
+fn wait_for_accepts_disappeared_and_rejects_unknown_state() {
+    let req = to_request("iphone_wait_for", &args(json!({"text": "设置", "state": "disappeared"}))).unwrap();
+    assert_eq!(serde_json::to_value(req).unwrap()["op"], "wait_for_disappearance");
+    assert!(to_request("iphone_wait_for", &args(json!({"text": "设置", "state": "any"}))).is_err());
+}
+
+#[test]
+fn element_limit_is_reported_in_structured_content() {
+    let reply: Response = serde_json::from_value(json!({
+        "kind": "text", "text": "one element, 16 more",
+        "data": {
+            "type": "elements",
+            "elements": [{"type":"Button","label":"设置","x":16,"y":16,"width":44,"height":44}],
+            "matched_count": 17, "truncated": true
+        }
+    }))
+    .unwrap();
+    let result = serde_json::to_value(to_result(reply)).unwrap();
+    assert_eq!(result["structuredContent"]["elements"].as_array().unwrap().len(), 1);
+    assert_eq!(result["structuredContent"]["matched_count"], 17);
+    assert_eq!(result["structuredContent"]["truncated"], true);
+}
+
+#[test]
+fn wrong_typed_parameters_are_errors_not_defaults() {
+    let args = |v: Value| v.as_object().unwrap().clone();
+    assert!(to_request("iphone_tap_element", &args(json!({"text": "设置", "index": -1}))).is_err());
+    assert!(to_request("iphone_list_elements", &args(json!({"limit": 1.5}))).is_err());
+    assert!(to_request("iphone_swipe", &args(json!({"from_x": 1, "from_y": 2, "to_x": "x", "to_y": 4}))).is_err());
+    // 写成字符串的数字照收（toolkit 的 pydantic 也收）
+    assert_eq!(
+        to_request("iphone_tap_element", &args(json!({"text": "设置", "index": "2"}))).unwrap(),
+        Request::TapElement {
+            text: "设置".into(),
+            index: 2,
+            max_age_ms: 0,
+            scroll: None,
+            selector: protocol::ElementSelector::default(),
+        }
+    );
+    assert_eq!(
+        to_request("iphone_list_elements", &args(json!({"limit": null}))).unwrap(),
+        Request::ListElements { filter: String::new(), limit: 150, max_age_ms: 0, keep_locked: false }
+    );
+}
+
+#[test]
+fn screenshot_region_needs_all_four() {
+    assert_eq!(
+        to_request("iphone_screenshot", &Map::new()).unwrap(),
+        Request::Screenshot { region: None, max_age_ms: 0 }
+    );
+    assert_eq!(
+        to_request("iphone_screenshot", &args(json!({"x": 0, "y": 55, "width": 430, "height": 40}))).unwrap(),
+        Request::Screenshot { region: Some((0.0, 55.0, 430.0, 40.0)), max_age_ms: 0 }
+    );
+    assert_eq!(
+        ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            to_request("iphone_screenshot", &args(json!({"x": 10, "y": 10}))).unwrap_err()
+        }),
+        "放大区域要同时给出 x、y、width、height"
+    );
+}
+
+/// 回归用例 #17：预期内的错误要作为工具错误、带可读文字返回
+#[test]
+fn errors_become_tool_errors_with_text() {
+    let r = to_result(Response::error("button 只能是 home / volume_up / volume_down / lock"));
+    assert_eq!(r.is_error, Some(true));
+    assert!(matches!(&r.content[0], ContentBlock::Text(t) if t.text.contains("button 只能是")));
+    let img = to_result(Response::image("AAAA".into(), "430x932 点".into(), None));
+    assert_eq!(img.content.len(), 2);
+    assert!(img.structured_content.is_none());
+    let with_geo = to_result(Response::image(
+        "AAAA".into(),
+        "430x932 点".into(),
+        Some(protocol::ImageGeometry {
+            width: 430,
+            height: 932,
+            point_width: 430.0,
+            point_height: 932.0,
+            region: protocol::ImageRegion { x: 0.0, y: 0.0, width: 430.0, height: 932.0 },
+            coordinate_scale: 1.0,
+        }),
+    ));
+    let sc = with_geo.structured_content.unwrap();
+    assert_eq!(sc["type"], "screenshot");
+    assert_eq!(sc["point_width"], 430.0);
+    assert_eq!(sc["coordinate_scale"], 1.0);
+    assert!(to_request("iphone_nope", &Map::new()).is_err());
+}
+
+#[tokio::test]
+async fn then_screenshot_reuses_settled_frame_only_when_settle_succeeded() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |arguments: Value| {
+        let req = CallToolRequestParams::new("iphone_tap").with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let daemon = async {
+        let ready = || Response::text(json!({"device":{"udid":"A"},"endpoint_id":"usb:1"}).to_string());
+        let img = || Response::image("AAAA".into(), "430x932".into(), None);
+        let steps = [
+            // 1. settle succeeds -> screenshot carries max_age_ms = THEN_SETTLE_MS
+            ("daemon", None, ready()),
+            ("tap", None, Response::text("Tapped")),
+            ("settle", None, Response::text("Picture still")),
+            ("screenshot", Some(THEN_SETTLE_MS), img()),
+            // 2. settle fails -> screenshot omits max_age_ms (0) so a fresh frame is fetched
+            ("daemon", None, ready()),
+            ("tap", None, Response::text("Tapped")),
+            ("settle", None, Response::error("settle failed")),
+            ("screenshot", Some(0), img()),
+        ];
+        for (op, expect_max_age, reply) in steps {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            if op == "daemon" {
+                assert_eq!(req["op"], "daemon");
+            } else {
+                assert_eq!(req["request"]["op"], op);
+                if let Some(expected) = expect_max_age {
+                    if expected == 0 {
+                        assert!(req["request"].get("max_age_ms").is_none(), "expected omitted max_age_ms: {req}");
+                    } else {
+                        assert_eq!(req["request"]["max_age_ms"], expected, "{req}");
+                    }
+                }
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        let ok = call(json!({"x": 10, "y": 20, "then": "screenshot"})).await;
+        assert_ne!(ok.is_error, Some(true));
+        let after_fail = call(json!({"x": 10, "y": 20, "then": "screenshot"})).await;
+        assert_ne!(after_fail.is_error, Some(true));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_device_switch_blocks_actions_until_observed_or_selected() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = McpServer::new(socket.clone(), false, None);
+    let call = |name: &'static str, arguments: Value| {
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let server = &server;
+        async move {
+            let CallToolResponse::Complete(result) = server.call_tool_inner(req).await.unwrap() else { panic!() };
+            result
+        }
+    };
+    let snap = |udid: &str, name: &str, ep: &str| {
+        Response::text(json!({"device": {"udid": udid, "name": name}, "endpoint_id": ep}).to_string())
+    };
+    let dev_a = protocol::ResponseDevice { udid: "PHONE-A".into(), name: "iPhone".into() };
+    let dev_b = protocol::ResponseDevice { udid: "IPAD-B".into(), name: "iPad".into() };
+    let daemon = async {
+        // Expected daemon requests:
+        // 1. iphone_screenshot on A (tagged with ResponseDevice -> zero extra daemon IPC!) -> binds A
+        // 2. daemon switched to B; iphone_tap -> daemon snapshot returns B -> REFUSED (no tap sent!)
+        // 3. iphone_batch -> daemon snapshot returns B -> REFUSED (no steps sent!)
+        // 4. iphone_screenshot on B (tagged with ResponseDevice -> zero extra daemon IPC!) -> warns & rebinds to B
+        // 5. iphone_tap on B -> daemon snapshot returns B -> ALLOWED, tap + alert_check sent to B
+        // 6. daemon switched back to A; iphone_list_devices (legacy untagged reply -> falls back to daemon snapshot)
+        //    -> warns & rebinds to A
+        // 7. iphone_select_device("IPAD-B") -> clears session binding (and sends source="mcp")
+        // 8. iphone_tap on B -> daemon snapshot returns B -> ALLOWED, tap + alert_check sent to B
+        let exchanges = [
+            ("screenshot", Response::image("AAAA".into(), "430x932".into(), None).with_device(Some(dev_a.clone()))),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("screenshot", Response::image("BBBB".into(), "744x1133".into(), None).with_device(Some(dev_b.clone()))),
+            ("daemon", snap("IPAD-B", "iPad", "usb:2")),
+            ("tap", Response::text("Tapped B")),
+            ("alert_check", Response::text("")),
+            ("list_devices", Response::text("iPhone (controlling)\niPad")),
+            ("daemon", snap("PHONE-A", "iPhone", "wifi:3")),
+            ("select_device", Response::text("Switched to iPad")),
+            ("daemon", snap("IPAD-B", "iPad", "usb:4")),
+            ("tap", Response::text("Tapped B again")),
+            ("alert_check", Response::text("")),
+        ];
+        for (expected_op, reply) in exchanges {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let op = if req["op"] == protocol::ON_ENDPOINT {
+                req["request"]["op"].as_str().unwrap()
+            } else {
+                req["op"].as_str().unwrap()
+            };
+            assert_eq!(op, expected_op, "unexpected request: {req}");
+            if op == "select_device" {
+                assert_eq!(req["source"], "mcp", "MCP select_device must report source=mcp: {req}");
+            }
+            peer.write_all(format!("{}\n", json!(reply)).as_bytes()).await.unwrap();
+        }
+    };
+    let client = async {
+        // 1. First observation binds the session to PHONE-A without warning (and without an extra daemon IPC)
+        let shot_a = call("iphone_screenshot", json!({})).await;
+        assert_ne!(shot_a.is_error, Some(true));
+        assert!(matches!(&shot_a.content[1], ContentBlock::Text(t) if t.text == "430x932"));
+
+        // 2. Daemon silently switched to IPAD-B -> tap is refused before reaching daemon
+        let blocked_tap = call("iphone_tap", json!({"x": 100, "y": 200})).await;
+        assert_eq!(blocked_tap.is_error, Some(true));
+        let data = blocked_tap.structured_content.unwrap();
+        assert_eq!(data["delivery"], "not_sent");
+        assert_eq!(data["stage"], "preflight");
+        assert!(
+            matches!(&blocked_tap.content[0], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B"))
+        );
+
+        // 3. Batch is also refused without sending any step, because refusal did not overwrite session binding
+        let blocked_batch = call("iphone_batch", json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}]})).await;
+        assert_eq!(blocked_batch.is_error, Some(true));
+        assert!(
+            matches!(&blocked_batch.content[0], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B"))
+        );
+
+        // 4. Observing the new device reports the switch and rebinds the session to IPAD-B
+        let shot_b = call("iphone_screenshot", json!({})).await;
+        assert_ne!(shot_b.is_error, Some(true));
+        assert!(
+            matches!(&shot_b.content[1], ContentBlock::Text(t) if t.text.contains("PHONE-A") && t.text.contains("IPAD-B") && t.text.contains("744x1133"))
+        );
+
+        // 5. Subsequent action on IPAD-B is now allowed
+        let tap_b = call("iphone_tap", json!({"x": 50, "y": 60})).await;
+        assert_ne!(tap_b.is_error, Some(true));
+
+        // 6. iphone_list_devices (with legacy untagged response) falls back to Request::Daemon, notices switch and rebinds to PHONE-A
+        let listed = call("iphone_list_devices", json!({})).await;
+        assert_ne!(listed.is_error, Some(true));
+        assert!(
+            matches!(&listed.content[0], ContentBlock::Text(t) if t.text.contains("IPAD-B") && t.text.contains("PHONE-A"))
+        );
+
+        // 7. Explicit iphone_select_device clears session binding so acting on IPAD-B works immediately
+        let sel = call("iphone_select_device", json!({"device": "IPAD-B"})).await;
+        assert_ne!(sel.is_error, Some(true));
+        let tap_b2 = call("iphone_tap", json!({"x": 10, "y": 20})).await;
+        assert_ne!(tap_b2.is_error, Some(true));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(daemon, client) }).await.unwrap();
+}
+
+#[test]
+fn http_service_configures_extended_session_and_sse_keep_alive() {
+    let svc = http_service(PathBuf::from("/tmp/ictl-test.sock"));
+    assert_eq!(svc.config.sse_keep_alive, Some(HTTP_SSE_KEEP_ALIVE));
+    assert!(svc.config.allowed_hosts.is_empty());
+    let mgr = http_session_manager();
+    assert_eq!(mgr.inner.session_config.keep_alive, Some(HTTP_SESSION_KEEP_ALIVE));
+    assert!(mgr.inner.session_config.keep_alive.unwrap() >= Duration::from_secs(3600));
+    assert_eq!(MAX_HTTP_SESSIONS, 64);
+}
+
+#[tokio::test]
+async fn bounded_session_manager_evicts_lru_at_cap_and_closes_task_sessions() {
+    use rmcp::transport::streamable_http_server::session::SessionManager;
+
+    let (_, _, sessions) = http_service_with_sessions(PathBuf::from("/tmp/ictl-test.sock"), None, 2);
+    assert_eq!(sessions.max_sessions(), 2);
+
+    // Create 2 sessions (fills cap) via the underlying SessionManager trait.
+    let mgr = BoundedSessionManager::new(2);
+    let (s1, _t1) = mgr.create_session().await.unwrap();
+    let (s2, _t2) = mgr.create_session().await.unwrap();
+    assert_eq!(mgr.active_sessions().await, 2);
+    assert!(mgr.has_session(&s1).await.unwrap());
+    assert!(mgr.has_session(&s2).await.unwrap());
+
+    // Touch s1 so s2 becomes the least-recently-used session.
+    mgr.bind_task(s1.as_ref(), "id:task-1");
+    mgr.touch(&s1);
+
+    // Creating s3 must evict s2 (LRU), keeping s1 active and capping total count at 2.
+    let (s3, _t3) = mgr.create_session().await.unwrap();
+    assert_eq!(mgr.active_sessions().await, 2);
+    assert!(mgr.has_session(&s1).await.unwrap(), "touched MRU session must survive eviction");
+    assert!(!mgr.has_session(&s2).await.unwrap(), "LRU session must be evicted when cap is reached");
+    assert!(mgr.has_session(&s3).await.unwrap());
+
+    // Closing task-1 immediately tears down s1 while leaving unbound s3 intact.
+    assert_eq!(mgr.close_task_sessions("id:task-1").await, 1);
+    assert!(!mgr.has_session(&s1).await.unwrap());
+    assert!(mgr.has_session(&s3).await.unwrap());
+    assert_eq!(mgr.active_sessions().await, 1);
+    assert_eq!(mgr.close_task_sessions("id:task-1").await, 0, "idempotent second close");
+}
+
+#[tokio::test]
+async fn call_tool_in_task_cancellation_emits_step_done_and_preserves_said() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+
+    let (tool_started_tx, tool_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (step_done_tx, step_done_rx) = tokio::sync::oneshot::channel::<Value>();
+    let daemon = tokio::spawn(async move {
+        let mut started_tx = Some(tool_started_tx);
+        let mut done_tx = Some(step_done_tx);
+        let mut held_conns = Vec::new();
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut peer);
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            match req["op"].as_str() {
+                Some("task_step") => {
+                    let go = json!({"step": 7, "said": ["别点确认按钮"]}).to_string();
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text(go)).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                }
+                Some("status") => {
+                    // Stall until the MCP call is cancelled.
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    held_conns.push(peer);
+                }
+                Some("task_step_done") => {
+                    if let Some(tx) = done_tx.take() {
+                        let _ = tx.send(req);
+                    }
+                    let more = json!({"step": 7, "said": ["顺便看下电量"]}).to_string();
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text(more)).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        held_conns
+    });
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        tool_started_rx.await.unwrap();
+        let _ = cancel_tx.send(());
+    });
+
+    let server = McpServer::new(temp.clone(), true, None);
+    let params = CallToolRequestParams::new("iphone_status");
+    let resp = protocol::as_task(
+        Some("tok-cancel".into()),
+        None,
+        server.call_tool_in_task_until(params, async {
+            let _ = cancel_rx.await;
+        }),
+    )
+    .await
+    .unwrap();
+
+    let CallToolResponse::Complete(res) = resp else {
+        panic!("expected Complete response");
+    };
+    assert_eq!(res.is_error, Some(true));
+    let texts: Vec<&str> = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    assert!(
+        texts.first().is_some_and(|t| t.contains("别点确认按钮") && t.contains("顺便看下电量")),
+        "cancelled tool result must prepend preserved `said` from before and after cancellation: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("调用已取消") || t.contains("Call cancelled")),
+        "cancelled tool result must still carry cancellation text: {texts:?}"
+    );
+
+    let done_req = tokio::time::timeout(Duration::from_secs(2), step_done_rx).await.unwrap().unwrap();
+    assert_eq!(done_req["step"], 7);
+    assert_eq!(done_req["ok"], false);
+    assert_eq!(done_req["steer"], true);
+    assert_eq!(done_req["task"], "tok-cancel");
+
+    daemon.abort();
+}
+
+/// A task's `iphone_type_text` with `secret`: announced to the daemon (the task's log, the viewer) with the text
+/// hidden, and its result reported without it; the tool itself still types the real text
+#[tokio::test]
+async fn call_tool_in_task_hides_secret_text_from_the_tasks_log() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let _dir = tempfile::tempdir_in("/tmp").unwrap();
+    let temp = _dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&temp).unwrap();
+    let daemon = tokio::spawn(async move {
+        let (mut step, mut typed) = (None, Vec::new());
+        while let Ok((mut peer, _)) = listener.accept().await {
+            let mut line = String::new();
+            if BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("task_step") => {
+                    step = Some(req.clone());
+                    Response::text(json!({"step": 3, "said": []}).to_string())
+                }
+                Some("task_step_done") => {
+                    let reply = format!("{}\n", serde_json::to_string(&Response::text("ok")).unwrap());
+                    peer.write_all(reply.as_bytes()).await.unwrap();
+                    return (step, req, typed);
+                }
+                // the action itself (and whatever the call asks first): fails, quoting what it typed
+                _ => {
+                    typed.push(req.clone());
+                    Response::error("输入框里是 hunter2,不是要输入的内容")
+                }
+            };
+            let reply = format!("{}\n", serde_json::to_string(&reply).unwrap());
+            peer.write_all(reply.as_bytes()).await.unwrap();
+        }
+        panic!("the daemon's listener closed")
+    });
+
+    let server = McpServer::new(temp.clone(), true, None);
+    let params = CallToolRequestParams::new("iphone_type_text")
+        .with_arguments(json!({"text": "hunter2", "secret": true}).as_object().cloned().unwrap());
+    let resp =
+        protocol::as_task(Some("tok".into()), None, server.call_tool_in_task_until(params, std::future::pending()))
+            .await
+            .unwrap();
+    let CallToolResponse::Complete(res) = resp else { panic!("expected Complete response") };
+    let texts: Vec<&str> = res.content.iter().filter_map(|c| c.as_text().map(|t| t.text.as_str())).collect();
+    assert!(texts.iter().any(|t| t.contains("hunter2")), "the agent still gets the whole result: {texts:?}");
+
+    let (step, done, typed) = tokio::time::timeout(Duration::from_secs(5), daemon).await.unwrap().unwrap();
+    let step = step.expect("the call was announced");
+    assert_eq!(step["args"], json!({"text": task::HIDDEN, "secret": true}), "{step}");
+    assert!(!done.to_string().contains("hunter2"), "{done}");
+    assert!(done["text"].as_str().unwrap().contains(task::HIDDEN), "{done}");
+    assert!(!typed.is_empty(), "the tool ran");
+    // what the phone is asked to type is the real text
+    let args = json!({"text": "hunter2", "secret": true}).as_object().cloned().unwrap();
+    assert_eq!(to_request("iphone_type_text", &args), Ok(Request::TypeText { text: "hunter2".into(), submit: false }));
+}
+
+#[test]
+fn requires_session_device_matches_every_pinned_tool() {
+    for tool in tools_with(true) {
+        let name = tool.name.as_ref();
+        let takes_then = ARG_NAMES.get(name).is_some_and(|args| args.iter().any(|a| a == "then"));
+        let expected_pinned = takes_then
+            || matches!(
+                name,
+                "iphone_batch"
+                    | "iphone_scroll_collect"
+                    | "iphone_install_app"
+                    | "iphone_uninstall_app"
+                    | "iphone_web_eval"
+            );
+        assert_eq!(requires_session_device(name), expected_pinned, "requires_session_device mismatch for tool {name}");
+        let is_select = name == "iphone_select_device";
+        let is_observe = observes_device_tool(name);
+        let roles = usize::from(expected_pinned) + usize::from(is_observe) + usize::from(is_select);
+        assert_eq!(roles, 1, "tool {name} must belong to exactly one of pinned / observing / select_device");
+    }
+    assert!(!requires_session_device(task::CONFIRM_TOOL));
+    assert!(!observes_device_tool(task::CONFIRM_TOOL));
+}

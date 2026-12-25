@@ -1,0 +1,11 @@
+# cargo-audit 的配置（CI 的 audit 任务读它；cargo-audit 只认 .cargo/audit.toml，
+# 放在仓库根目录是不生效的）。
+#
+# 规矩：每条豁免都要写明「实际暴露面是什么」和「什么情况下必须回来重新处理」。
+# 只写一句「暂不处理」的条目请直接删掉——那等于把盲区又糊回去。
+#
+# CI 跑的是 `cargo audit`（不加 --deny warnings）：有漏洞就挂，unmaintained / yanked
+# 只作为提示显示。前者是安全问题，后者是维护状况，不该用同一个闸门。
+
+[advisories]
+ignore = []

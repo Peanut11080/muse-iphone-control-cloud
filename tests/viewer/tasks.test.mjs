@@ -1,0 +1,508 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { bootViewer, viewerPage } from './page.mjs';
+
+const html = viewerPage();
+
+// The page's task handlers, with the network and rendering replaced (same approach as actions.test.mjs)
+function handlers(names, context) {
+  const functions = names.map(name => {
+    const match = html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'));
+    assert.ok(match, name);
+    return match[0];
+  });
+  return runInNewContext(functions.join('\n') + '\n({' + names.join(', ') + '})', context);
+}
+
+const ACTIVE = ['running', 'paused', 'takeover', 'waiting'];
+const noop = () => {};
+
+function page(tasks, serverTasks) {
+  const S = { mode: 'live', tasks, seq: tasks.length, expanded: new Set(), agents: [] };
+  const followed = [], shown = [];
+  const context = {
+    S, ACTIVE, adopting: false, tr: String, show: m => shown.push(m), renderAll: noop, scrollConvo: noop,
+    BUILTIN_AGENTS: { claude: 'Claude Code', codex: 'Codex' },
+    activeTask: () => S.tasks.find(t => ACTIVE.includes(t.status)),
+    follow: (task, id) => { task.remoteId = id; followed.push([task, id]); },
+    calls: 0,
+    async api(path) { context.calls++; assert.equal(path, '/api/agent/tasks'); return { tasks: serverTasks }; },
+  };
+  return { S, followed, shown, context, ...handlers(['isExternal', 'lostTask', 'wantsTasks', 'adoptTask'], context) };
+}
+
+test('a task that was running before the reload is followed again', async () => {
+  const mine = { id: 't1', status: 'running', steps: [{ id: 1, status: 'running' }], remoteId: 'abc', reattach: true };
+  const { followed, adoptTask } = page([mine], [{ id: 'abc', state: 'paused', title: 'x', owner: 'claude' }]);
+  await adoptTask();
+  assert.deepEqual(followed.map(([t, id]) => [t.id, id]), [['t1', 'abc']]);
+  assert.equal(mine.reattach, false);
+  assert.equal(mine.status, 'running', 'the replayed events set the state');
+});
+
+test('a task the daemon no longer knows is marked stopped', async () => {
+  const mine = { id: 't1', status: 'waiting', steps: [{ id: 1, status: 'waiting' }], remoteId: 'gone', reattach: true };
+  const { followed, adoptTask } = page([mine], []);
+  await adoptTask();
+  assert.equal(followed.length, 0);
+  assert.equal(mine.status, 'stopped');
+  assert.equal(mine.steps[0].status, 'stopped');
+});
+
+test('a task started elsewhere shows up with its title and who runs it', async () => {
+  const done = { id: 't1', status: 'success', steps: [], remoteId: 'old' };
+  const server = [{ id: 'old', state: 'completed' }, { id: 'ext', state: 'running', title: '查天气', owner: 'happyclaw', started: 5 }];
+  const { S, followed, shown, adoptTask } = page([done], server);
+  await adoptTask();
+  assert.equal(S.tasks.length, 2);
+  assert.deepEqual(shown, ['接上了一个正在进行的外部任务'], 'not called an AI task');
+  const t = S.tasks[1];
+  assert.deepEqual([t.prompt, t.agent, t.status, t.startedAt], ['查天气', 'happyclaw', 'running', 5]);
+  assert.deepEqual(followed.map(([, id]) => id), ['ext']);
+  await adoptTask();
+  assert.equal(S.tasks.length, 2, 'only once');
+});
+
+test('nothing to ask while this page follows its own task', async () => {
+  const mine = { id: 't1', status: 'running', steps: [], remoteId: 'abc' };
+  const { context, adoptTask } = page([mine], []);
+  await adoptTask();
+  assert.equal(context.calls, 0);
+});
+
+function who(agents = []) {
+  const S = { agents, tasks: [] };
+  const context = { S, tr: String };
+  runInNewContext(html.match(/^const BUILTIN_AGENTS = .*$/m)[0] + '\nthis.BUILTIN_AGENTS = BUILTIN_AGENTS;', context);
+  return { S, ...handlers(['isExternal', 'agentLabel'], context) };
+}
+
+test('each task shows who runs it; a task opened elsewhere is marked external', () => {
+  const { isExternal, agentLabel } = who([{ id: 'claude', name: 'Claude Code', available: true }]);
+  const live = agent => ({ source: 'live', agent });
+  assert.equal(agentLabel(live('claude')), 'Claude Code');
+  assert.equal(agentLabel(live('codex')), 'Codex', 'known even before the backends are read');
+  assert.equal(agentLabel(live('happyclaw')), 'happyclaw · 外部任务');
+  assert.equal(agentLabel({ source: 'demo', agent: 'claude' }), 'AI 助手');
+  assert.equal(agentLabel({ source: 'live' }), 'AI 助手', 'records saved before the agent was kept');
+  assert.deepEqual([live('claude'), live('codex'), live('external'), { source: 'live' }].map(isExternal), [false, false, true, false]);
+});
+
+test('a task opened elsewhere is never run again as a prompt', () => {
+  const { S } = who();
+  const started = [];
+  const context = { S, tr: String, show: () => {}, BUILTIN_AGENTS: { claude: 'Claude Code', codex: 'Codex' }, activeTask: () => null, startTask: p => { started.push(p); return true; } };
+  const { rerunTask } = handlers(['isExternal', 'rerunTask'], context);
+  S.tasks = [{ id: 't1', source: 'live', agent: 'external', prompt: '外部任务测试' }, { id: 't2', source: 'live', agent: 'claude', prompt: '打开设置' }];
+  rerunTask('t1');
+  rerunTask('t2');
+  assert.deepEqual(started, ['打开设置']);
+});
+
+// The list comes with the page's /api/info poll (`?tasks=1` while it wants one): no request of its own then
+test('a task list from the info poll is used as it is', async () => {
+  const { followed, context, wantsTasks, adoptTask } = page([], []);
+  assert.equal(wantsTasks(), true, 'no task followed: the poll asks for the list');
+  await adoptTask([{ id: 'xyz', state: 'running', title: 'from elsewhere', owner: 'external' }]);
+  assert.equal(context.calls, 0, 'no request of its own');
+  assert.deepEqual(followed.map(([, id]) => id), ['xyz']);
+  assert.equal(wantsTasks(), false, 'following one now: the poll stops asking');
+});
+
+// The event stream replays the whole task on each connection: a step's mark is drawn once, not again on reconnecting
+function streams() {
+  const made = [];
+  class FakeES {
+    static CLOSED = 2;
+    constructor(url) { this.url = url; this.on = {}; this.readyState = 0; made.push(this); }
+    addEventListener(name, f) { this.on[name] = f; }
+    close() { this.readyState = 2; }
+    emit(name, data) { this.on[name]({ data: JSON.stringify(data) }); }
+  }
+  return { made, FakeES };
+}
+
+// Exercise the real controls, API error handling and event handlers together.
+async function livePage(started = true) {
+  const { ctx, S, el } = bootViewer();
+  Object.assign(S, { mode: 'live', udid: 'phone', agent: 'codex' });
+  ctx.EventSource = streams().FakeES;
+  const sent = [], shown = [];
+  ctx.show = text => shown.push(text);
+  ctx.fetch = async (path, init) => {
+    sent.push([path, JSON.parse(init.body)]);
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  if (started) await ctx.adoptTask([{ id: 'abc', state: 'running', owner: 'codex', title: 'Test' }]);
+  return { ctx, S, el, task: S.tasks[0], sent, shown };
+}
+
+test('a failed task control keeps the last server state, confirmation and stream', async () => {
+  const { ctx, task, shown, el } = await livePage();
+  const es = task.es;
+  ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ message: 'offline' }) });
+  for (const [state, action] of [['running', 'pause'], ['paused', 'resume'], ['running', 'takeover'], ['takeover', 'handback']]) {
+    es.emit('state', { state });
+    shown.length = 0;
+    await ctx.control(action);
+    assert.equal(task.status, state, action);
+    assert.equal(shown.length, 1);
+    assert.match(shown[0], /^未能确认操作结果：.*offline/);
+  }
+  es.emit('confirm', { step: 3, action: '发送消息', detail: 'test' });
+  ctx.fetch = async () => ({ ok: false, status: 409, json: async () => ({ message: '这一步已经不在等确认了' }) });
+  shown.length = 0;
+  await ctx.answerConfirm(true);
+  assert.equal(task.status, 'waiting');
+  assert.equal(task.steps[0].status, 'waiting');
+  assert.match(shown[0], /^操作没有生效：.*这一步已经不在等确认了/);
+  ctx.fetch = async () => ({ ok: false, status: 503, json: async () => ({ message: 'offline' }) });
+  for (const approve of [true, false]) {
+    await ctx.answerConfirm(approve);
+    assert.equal(task.status, 'waiting');
+    assert.equal(task.steps[0].status, 'waiting');
+  }
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.stopTask();
+  assert.equal(task.status, 'waiting');
+  assert.equal(el('runbar').hidden, false);
+  assert.notEqual(es.readyState, ctx.EventSource.CLOSED);
+  es.emit('state', { state: 'takeover' });
+  assert.equal(task.status, 'takeover');
+});
+
+test('a step waiting for the user can be answered after taking over', async () => {
+  const { ctx, task, sent, shown, el } = await livePage();
+  const es = task.es;
+  es.emit('confirm', { step: 3, action: '发送消息', detail: 'test' });
+  await ctx.control('takeover');
+  es.emit('state', { state: 'takeover' });
+  assert.match(el('runbar').innerHTML, /data-action="goto-confirm"/);
+  await ctx.control('handback');
+  es.emit('state', { state: 'waiting' });
+  assert.equal(task.steps[0].status, 'waiting');
+  await ctx.control('takeover');
+  es.emit('state', { state: 'takeover' });
+  await ctx.answerConfirm(true);
+  assert.deepEqual(sent.at(-1), ['/api/agent/tasks/abc/confirm', { step: 3, approve: true }]);
+  es.emit('step', { id: 3, status: 'ok' });
+  assert.equal(task.steps[0].status, 'ok');
+  assert.equal(task.status, 'takeover');
+  assert.doesNotMatch(el('runbar').innerHTML, /data-action="goto-confirm"/, 'step completion clears goto-confirm during takeover');
+  assert.equal(shown.at(-1), '已批准，交还 AI 后继续执行');
+  await ctx.control('handback');
+  es.emit('state', { state: 'running' });
+  assert.equal(task.status, 'running');
+});
+
+test('a late control reply cannot overwrite newer events or report success after done', async () => {
+  const { ctx, task, shown } = await livePage();
+  const reply = Promise.withResolvers();
+  ctx.fetch = () => reply.promise;
+  const pause = ctx.control('pause');
+  assert.equal(task.status, 'running');
+  task.es.emit('state', { state: 'paused' });
+  task.es.emit('done', { ok: true, summary: 'finished' });
+  reply.resolve({ ok: true, json: async () => ({ ok: true }) });
+  await pause;
+  assert.equal(task.status, 'success');
+  assert.equal(shown.at(-1), 'AI 任务已完成');
+});
+
+test('stop while starting waits for the task id, then follows the stream through done', async () => {
+  const { ctx, S, sent, el } = await livePage(false);
+  const start = Promise.withResolvers(), send = ctx.fetch;
+  ctx.fetch = (path, init) => path === '/api/agent/tasks' ? start.promise : send(path, init);
+  ctx.startTask('test');
+  const pause = ctx.control('pause');
+  const task = S.tasks[0], stop = ctx.stopTask();
+  await ctx.stopTask(); // repeated click while waiting for the id
+  assert.equal(task.status, 'running');
+  start.resolve({ ok: true, json: async () => ({ ok: true, id: 'new' }) });
+  await Promise.all([pause, stop]);
+  assert.deepEqual(sent, [['/api/agent/tasks/new/stop', {}]]);
+  assert.notEqual(task.es.readyState, ctx.EventSource.CLOSED);
+  task.es.emit('done', { stopped: true, summary: 'cancelled' });
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.summary, 'cancelled');
+  assert.equal(el('runbar').hidden, true);
+});
+
+test('a stop dialog cannot stop the task that replaced its original target', async () => {
+  const { ctx, task, sent, el } = await livePage();
+  const button = el('test-stop');
+  button.dataset.action = 'stop';
+  button.dispatchEvent({ type: 'click' });
+  assert.equal(el('stop-dialog').open, true);
+  task.es.emit('done', { ok: true, summary: 'finished' });
+  await ctx.adoptTask([{ id: 'next', state: 'running', owner: 'codex', title: 'Next' }]);
+  el('stop-confirm').dispatchEvent({ type: 'click' });
+  assert.deepEqual(sent, []);
+  assert.equal(el('runbar').hidden, false);
+});
+
+test('an unreachable task list leaves the task available for reattachment', async () => {
+  const { ctx, task } = await livePage();
+  const old = task.es;
+  old.close();
+  ctx.setTimeout = fn => fn(); // run the reconnect delays immediately
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.status, 'running');
+  assert.equal(task.reattach, true);
+  await ctx.adoptTask([{ id: task.remoteId, state: 'paused' }]);
+  assert.notEqual(task.es, old);
+  task.es.emit('state', { state: 'paused' });
+  assert.equal(task.status, 'paused');
+});
+
+test('reattach after streamClosed recovers while state SSE stays open and preserves lost-stream summary', async () => {
+  const { ctx, S, task } = await livePage();
+  // Open /api/events SSE (simulating healthy state stream whose deduplicated tasks channel stays quiet).
+  const created = [];
+  const BaseES = ctx.EventSource;
+  ctx.EventSource = class extends BaseES {
+    constructor(url) { super(url); created.push(this); }
+  };
+  ctx.startStateEvents();
+  const stateEs = created.find(e => e.url.startsWith('/api/events'));
+  assert.ok(stateEs, 'state SSE opened');
+  stateEs.on.open();
+
+  const oldEs = task.es;
+  oldEs.close();
+  const origSetTimeout = ctx.setTimeout;
+  ctx.setTimeout = fn => fn();
+  ctx.fetch = async () => { throw new TypeError('disconnected'); };
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.reattach, true);
+
+  // Even while state SSE remains open with no new `tasks` event, pollInfo reattaches once /api/agent/tasks recovers.
+  let taskListFetches = 0;
+  ctx.setTimeout = () => 0; // don't recurse pollInfo timer
+  ctx.fetch = async path => {
+    if (path === '/api/agent/tasks') {
+      taskListFetches++;
+      return { ok: true, json: async () => ({ tasks: [{ id: task.remoteId, state: 'running' }] }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await ctx.pollInfo();
+  assert.equal(taskListFetches, 1, 'pollInfo polled /api/agent/tasks for pending reattach while state SSE was open');
+  assert.equal(task.reattach, false);
+  assert.notEqual(task.es, oldEs);
+
+  // A stale streamClosed referencing the replaced EventSource must not open a duplicate stream or re-flag reattach.
+  const currentEs = task.es;
+  ctx.setTimeout = fn => fn();
+  ctx.fetch = async () => { throw new TypeError('stale'); };
+  await ctx.streamClosed(task, task.remoteId, 0, oldEs);
+  assert.equal(task.es, currentEs);
+  assert.equal(task.reattach, false);
+
+  // If the daemon forgot the task after stream loss, adoptTask uses the stream-lost summary (not page-reload copy).
+  currentEs.close();
+  await ctx.streamClosed(task, task.remoteId);
+  assert.equal(task.reattach, true);
+  await ctx.adoptTask([]);
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.summary, '和这个任务的事件流断开了，页面不再跟踪它的进度。');
+  assert.equal(S.tasks.some(t => t.reattach), false);
+  ctx.setTimeout = origSetTimeout;
+});
+
+test('runLive passes a timeout signal and fails cleanly if start returns no task id', async () => {
+  const { ctx, S, el } = await livePage(false);
+  let sawSignal = false;
+  ctx.fetch = async (path, init) => {
+    if (path === '/api/agent/tasks') {
+      sawSignal = !!init.signal;
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  ctx.startTask('test');
+  const task = S.tasks[0];
+  await task.starting;
+  assert.equal(sawSignal, true, 'start request carries AbortSignal timeout');
+  assert.equal(task.status, 'failed');
+  assert.equal(el('runbar').hidden, true);
+});
+
+test('a step mark is drawn once however often the stream replays it', () => {
+  const { made, FakeES } = streams();
+  const marks = [];
+  const task = { id: 't1', status: 'running', steps: [] };
+  const context = { ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop, refreshStatusSoon: noop,
+    drawMark: (...a) => marks.push(a), finish: noop, streamClosed: noop };
+  const { follow } = handlers(['upsertStep', 'follow'], context);
+  const tap = { id: 1, tool: 'iphone_tap', status: 'running', gesture: { kind: 'tap', x: 1, y: 2 } };
+  follow(task, 'abc');
+  made[0].emit('step', tap);
+  follow(task, 'abc');                       // reconnected: the same step replayed
+  made[1].emit('step', tap);
+  made[1].emit('step', { ...tap, id: 2 });
+  assert.equal(marks.length, 2, 'step 1 once, step 2 once');
+});
+
+// The steps saved before a reload keep their gestures, so the replayed stream doesn't draw them again
+test('a mark drawn before a reload is not drawn again after it', () => {
+  const { made, FakeES } = streams();
+  const marks = [];
+  const S = { tasks: [{ id: 't1', status: 'running', remoteId: 'abc', steps: [] }] };
+  const context = { S, MAX_TASKS: 50, ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop,
+    refreshStatusSoon: noop, drawMark: (...a) => marks.push(a), finish: noop, streamClosed: noop };
+  const { follow, serializeTasks } = handlers(['upsertStep', 'follow', 'serializeTasks'], context);
+  const tap = { id: 1, tool: 'iphone_tap', status: 'ok', gesture: { kind: 'tap', x: 1, y: 2 } };
+  follow(S.tasks[0], 'abc');
+  made[0].emit('step', tap);
+  assert.equal(marks.length, 1);
+  const [saved] = JSON.parse(serializeTasks(false));   // the page reloads
+  follow(saved, 'abc');
+  made[1].emit('step', tap);
+  assert.equal(marks.length, 1, 'known before the reload');
+  made[1].emit('step', { ...tap, id: 2 });
+  assert.equal(marks.length, 2, 'a new one is drawn');
+});
+
+// A task that ends leaves no step spinning: an older daemon sends done with a step still open
+test('steps still open when a task ends are stopped', () => {
+  const task = { id: 't1', status: 'running', steps: [{ id: 1, status: 'ok' }, { id: 2, status: 'running' }, { id: 3, status: 'waiting' }] };
+  const context = { S: { expanded: new Set() }, tr: String, show: noop, renderAll: noop, scrollConvo: noop };
+  const { finish } = handlers(['finish'], context);
+  finish(task, 'stopped', '');
+  assert.deepEqual(task.steps.map(s => s.status), ['ok', 'stopped', 'stopped']);
+});
+
+test('an unknown task state is shown as it is and does not replace a known one', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', steps: [] };
+  const context = { ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop, refreshStatusSoon: noop, drawMark: noop, finish: noop, streamClosed: noop };
+  const { follow } = handlers(['upsertStep', 'follow'], context);
+  follow(task, 'abc');
+  made[0].emit('state', { state: 'something-new' });
+  assert.equal(task.status, 'running');
+  made[0].emit('state', { state: 'paused' });
+  assert.equal(task.status, 'paused');
+  const state = html.match(/^function taskStatus\([^]*?^}/m) || html.match(/^function taskStatus.*$/m);
+  const ts = runInNewContext(html.match(/^const TASK_STATUS = \{[^]*?^\};/m)[0] + '\n' + state[0] + '\ntaskStatus', { tr: String });
+  assert.equal(ts('something-new').label, 'something-new');
+  assert.equal(ts('paused').label, '已暂停');
+});
+
+test('a stream the browser gave up on is followed again if the task is still there, else marked stopped', async () => {
+  const { made, FakeES } = streams();
+  for (const [server, want] of [[[{ id: 'abc', state: 'running' }], 'followed'], [[], 'stopped']]) {
+    made.length = 0;
+    const task = { id: 't1', status: 'running', steps: [{ id: 1, status: 'running' }], remoteId: 'abc' };
+    const context = { ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop, refreshStatusSoon: noop, drawMark: noop, finish: noop,
+      sleep: async () => {}, api: async () => ({ tasks: server }) };
+    const h = handlers(['upsertStep', 'follow', 'lostTask', 'streamClosed'], context);
+    runInNewContext(html.match(/^const REFOLLOW_MS = .*$/m)[0] + '\n' + html.match(/^const LOST_STREAM = .*$/m)[0] + '\nthis.REFOLLOW_MS = REFOLLOW_MS; this.REFOLLOW_TRIES = REFOLLOW_TRIES; this.LOST_STREAM = LOST_STREAM;', context);
+    context.follow = h.follow; context.lostTask = h.lostTask; context.streamClosed = h.streamClosed;
+    await h.streamClosed(task, 'abc');
+    assert.equal(want === 'followed' ? made.length : task.status, want === 'followed' ? 1 : 'stopped', want);
+  }
+});
+
+// What the user says to a running task (#146): one entry per message however often the stream replays it, its
+// delivery followed; one still waiting when the task ends never reached the agent, and steps aren't counted with them
+test('a message to a running task is shown once, with whether it reached the agent', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', steps: [] };
+  const context = { S: { expanded: new Set() }, ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop,
+    refreshStatusSoon: noop, drawMark: noop, streamClosed: noop };
+  const h = handlers(['upsertStep', 'upsertNote', 'stepCount', 'finish', 'follow'], context);
+  context.finish = h.finish;
+  const replay = es => {
+    es.emit('step', { id: 1, tool: 'iphone_screenshot', status: 'ok' });
+    es.emit('note', { id: 1, text: '用第二个账号', status: 'pending', by: 'viewer:owner' });
+    es.emit('note', { id: 1, status: 'delivered', how: 'refused' });
+    es.emit('note', { id: 2, text: '<b>跳过</b>', status: 'pending' });
+  };
+  h.follow(task, 'abc');
+  replay(made[0]);
+  h.follow(task, 'abc');                       // reconnected: replayed from the start
+  replay(made[1]);
+  const notes = task.steps.filter(s => s.note != null);
+  assert.deepEqual(notes.map(s => [s.note, s.thought, s.status]), [[1, '用第二个账号', 'delivered'], [2, '<b>跳过</b>', 'pending']]);
+  assert.equal(h.stepCount(task), 1, 'messages are not steps');
+  made[1].emit('done', { ok: false, stopped: true, outcome: 'cancelled', summary: '' });
+  assert.equal(notes[1].status, 'undelivered');
+});
+
+// While a live task runs, the composer sends what is typed to it instead of starting a task; a demo task takes nothing
+test('the composer sends a message to the task under way', async () => {
+  const calls = [], shown = [];
+  const promptEl = { value: '  用第二个账号 ' };
+  const live = { id: 't1', source: 'live', status: 'paused', remoteId: 'abc', steps: [] };
+  const S = { mode: 'live', udid: 'u', tasks: [live], readOnly: false };
+  const context = { S, ACTIVE, promptEl, tr: String, show: (m, k) => shown.push([m, k]), autosize: noop, MAX_SAY: 2000, saying: false,
+    activeTask: () => S.tasks.find(t => ACTIVE.includes(t.status)),
+    async api(path, body) { calls.push([path, body]); return { ok: true }; } };
+  runInNewContext('var saying = false; var MAX_SAY = 2000;', context);
+  const { sendPrompt } = handlers(['sendSay', 'sendPrompt'], context);
+  await sendPrompt();
+  assert.equal(JSON.stringify(calls), JSON.stringify([['/api/agent/tasks/abc/say', { text: '用第二个账号' }]]));
+  assert.equal(promptEl.value, '', 'cleared once sent');
+  promptEl.value = 'x'.repeat(2001);
+  await sendPrompt();
+  assert.equal(calls.length, 1, 'too long: not sent');
+  S.tasks = [{ id: 't2', source: 'demo', status: 'running', steps: [] }];
+  promptEl.value = '演示';
+  await sendPrompt();
+  assert.equal(calls.length, 1, 'a demo task takes no messages');
+});
+
+// A page that lost a task stops waiting for its messages too; sending one needs no phone connected
+test('a lost task leaves no message waiting, and a message needs no phone', () => {
+  const t = { id: 't1', status: 'running', steps: [{ note: 1, status: 'pending' }, { id: 1, status: 'running' }] };
+  const { lostTask } = handlers(['lostTask'], { tr: String });
+  lostTask(t);
+  assert.deepEqual(t.steps.map(s => s.status), ['undelivered', 'stopped']);
+  const send = { disabled: null };
+  const S = { mode: 'live', udid: null, tasks: [{ id: 't2', source: 'live', status: 'running', steps: [] }] };
+  const context = { S, ACTIVE, promptEl: { value: 'x', disabled: false }, $: () => send, activeTask: () => S.tasks.find(x => ACTIVE.includes(x.status)) };
+  const { syncSend } = handlers(['syncSend'], context);
+  syncSend();
+  assert.equal(send.disabled, false, 'unplugged: the message still goes to the task');
+  S.tasks = [];
+  syncSend();
+  assert.equal(send.disabled, true, 'no task and no device: nothing to start');
+});
+
+test('malformed JSON on task SSE events is ignored safely without throwing or breaking subsequent events', () => {
+  const { made, FakeES } = streams();
+  const task = { id: 't1', status: 'running', steps: [] };
+  let finished = null;
+  const context = {
+    ACTIVE,
+    EventSource: FakeES,
+    tr: String,
+    show: noop,
+    renderAll: noop,
+    renderTurns: noop,
+    scrollConvo: noop,
+    refreshStatusSoon: noop,
+    drawMark: noop,
+    streamClosed: noop,
+    finish: (t, status, summary) => { finished = { status, summary }; t.status = status; },
+  };
+  const h = handlers(['upsertStep', 'upsertNote', 'follow'], context);
+  h.follow(task, 'abc');
+  const es = made[0];
+  for (const evName of ['step', 'note', 'confirm', 'state', 'done']) {
+    assert.doesNotThrow(() => {
+      es.on[evName]({ data: '{bad-json' });
+    }, `${evName} must ignore malformed JSON without throwing`);
+  }
+  assert.equal(task.steps.length, 0);
+  assert.equal(task.status, 'running');
+  assert.equal(finished, null);
+  // Valid events after malformed frames still work normally.
+  es.emit('step', { id: 1, tool: 'iphone_status', status: 'ok' });
+  es.emit('done', { ok: true, summary: 'all good' });
+  assert.equal(task.steps.length, 1);
+  assert.deepEqual(finished, { status: 'success', summary: 'all good' });
+});

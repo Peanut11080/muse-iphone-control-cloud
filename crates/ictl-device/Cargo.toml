@@ -1,0 +1,41 @@
+[package]
+name = "ictl-device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "设备层：发现、配对、隧道、开发者镜像、HID、截图、App"
+
+[features]
+debug-cmds = ["idevice/tunnel_mtu_probe"]
+# Exposes test-only constructors (`Device::from_endpoint_at`, `Device::seed_kept_lockdown_for_test`, `PendingRestore::for_test`, `Tunnel::for_test_duplex`) for downstream workspace tests.
+test-hooks = []
+
+[dependencies]
+ictl-ax.workspace = true
+ictl-types.workspace = true
+ictl-ui.workspace = true
+ictl-l10n.workspace = true
+ictl-webinspector.workspace = true
+idevice.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+plist.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+mdns-sd.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+ictl-fs = { workspace = true, features = ["test-hooks"] }
+base64.workspace = true
+serde_json.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true

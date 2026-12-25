@@ -1,0 +1,769 @@
+//! Single-task lifecycle: event emission, steps, thoughts, user confirmations, and control actions.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use ictl_protocol::{Request, Response, TaskEvent, TaskInfo};
+
+use super::store::{PendingLine, encode_line, read_events_prefix};
+use super::{Asked, End, Status, Subscription, Task, TaskState, cancelled, ended_message, now_ms, refuse};
+
+/// A thought sent this soon after a step started belongs to that step (it comes from the agent's output, which
+/// reaches its opener slightly after the tool call reached the daemon)
+const LATE_THOUGHT: Duration = Duration::from_secs(2);
+/// Lines of a step's result kept for the page
+const RESULT_LINES: usize = 6;
+
+impl Task {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn udid(&self) -> &str {
+        &self.udid
+    }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, TaskState> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn info(&self) -> TaskInfo {
+        let st = self.lock();
+        TaskInfo {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            owner: self.owner.clone(),
+            udid: self.udid.clone(),
+            state: st.status.name().into(),
+            started: self.started,
+            ended: st.ended,
+            steps: st.next_step - 1,
+            apps: st.scope.clone(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.lock().status.active()
+    }
+
+    pub(super) fn emit(&self, st: &mut TaskState, name: &str, data: Value) {
+        // `done` is the last event: readers stop at it (the page, `task events`), and a log replayed later ends there
+        if !st.status.active() && name != "done" {
+            return;
+        }
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        let e = TaskEvent { event: name.into(), data };
+        // `task` (header) and `done` (terminal outcome) are always persisted even after hitting the cap so restart
+        // recovery never misclassifies a finished task as `interrupted` and lagged followers always receive `done`.
+        let essential = matches!(name, "task" | "done");
+        if !essential && st.capped {
+            let _ = self.tx.send((seq, e));
+            return;
+        }
+        let line = encode_line(seq, &e);
+        let line_bytes = line.len() as u64;
+        let over_limit = !essential
+            && (st.stored_events >= st.max_events || st.stored_bytes.saturating_add(line_bytes) > st.max_bytes);
+        if over_limit {
+            st.capped = true;
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "任务 {} 日志达到上限（{} 条 / {} 字节），后续普通事件不再落盘（保留终态 done）",
+                    "Task {} log reached its limit ({} events / {} bytes); skipping further ordinary events on disk (done is still kept)",
+                    self.id,
+                    st.max_events,
+                    st.max_bytes
+                )
+            );
+            let _ = self.tx.send((seq, e));
+            return;
+        }
+        if let Some(f) = self.file.as_deref() {
+            if !st.evicted {
+                let generation = self.writer.as_deref().map_or(0, |w| w.current_generation());
+                st.unflushed.push_back(PendingLine { seq, event: e.clone(), line, generation });
+                st.stored_events += 1;
+                st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+                if !st.writer_queued
+                    && !st.writer_retry
+                    && let Some(w) = self.writer.as_deref()
+                {
+                    let min_generation = st.unflushed.front().map_or(generation, |p| p.generation);
+                    st.writer_queued = true;
+                    if !w.schedule(std::sync::Arc::downgrade(&self.st), f.to_owned(), min_generation) {
+                        st.writer_queued = false;
+                    }
+                }
+            }
+        } else {
+            st.log.push((seq, e.clone()));
+            st.stored_events += 1;
+            st.stored_bytes = st.stored_bytes.saturating_add(line_bytes);
+        }
+        let _ = self.tx.send((seq, e));
+    }
+
+    /// Marks this task evicted past [`super::KEEP`] so no late write can recreate its deleted log file.
+    pub(super) fn evict(&self) {
+        let mut st = self.lock();
+        st.evicted = true;
+        st.unflushed.clear();
+        st.writer_retry = false;
+    }
+
+    fn set_status(&self, st: &mut TaskState, s: Status) {
+        if st.status != s && st.status.active() {
+            st.status = s;
+            if s.active() {
+                self.emit(st, "state", json!({"state": s.name()}));
+            }
+            self.changed.notify_waiters();
+            #[cfg(test)]
+            self.test_sync.notify.notify_waiters();
+        }
+    }
+
+    /// Takes a consistent snapshot of the task's stored history and its live broadcast receiver without holding the
+    /// task mutex during disk reads: waits briefly for queued background writes to flush (without blocking the runtime),
+    /// then subscribes to `tx` under the lock and stitches any flushed disk prefix with un-flushed / in-memory events.
+    pub async fn subscribe(&self) -> Subscription {
+        if let Some(w) = self.writer.as_deref() {
+            let needs_flush = !self.lock().unflushed.is_empty();
+            if needs_flush {
+                w.flush_async(Duration::from_secs(2)).await;
+            }
+        }
+        enum Source {
+            File { path: PathBuf, len: u64 },
+            Hybrid { path: Option<PathBuf>, prefix_len: u64, tail: Vec<(u64, TaskEvent)> },
+        }
+        let (source, snap_seq, rx, ended) = {
+            let st = self.lock();
+            let rx = self.tx.subscribe();
+            let snap_seq = st.next_seq;
+            let ended = !st.status.active();
+            let source = match self.file.as_deref() {
+                Some(f) if st.unflushed.is_empty() => Source::File { path: f.to_owned(), len: st.flushed_bytes },
+                Some(f) => Source::Hybrid {
+                    path: Some(f.to_owned()),
+                    prefix_len: st.flushed_bytes,
+                    tail: st.unflushed.iter().map(|p| (p.seq, p.event.clone())).collect(),
+                },
+                None => Source::Hybrid { path: None, prefix_len: 0, tail: st.log.clone() },
+            };
+            (source, snap_seq, rx, ended)
+        };
+        let events = match source {
+            Source::Hybrid { prefix_len: 0, tail, .. } | Source::Hybrid { path: None, tail, .. } => tail,
+            Source::Hybrid { path: Some(path), prefix_len, tail } => {
+                let mut prefix = tokio::task::spawn_blocking(move || read_events_prefix(&path, prefix_len))
+                    .await
+                    .unwrap_or_default();
+                prefix.extend(tail);
+                prefix
+            }
+            Source::File { len: 0, .. } => Vec::new(),
+            Source::File { path, len } => {
+                tokio::task::spawn_blocking(move || read_events_prefix(&path, len)).await.unwrap_or_default()
+            }
+        };
+        Subscription { events, snap_seq, rx, ended }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_log_limits(&self, max_events: usize, max_bytes: u64) {
+        let mut st = self.lock();
+        st.max_events = max_events;
+        st.max_bytes = max_bytes;
+    }
+
+    /// Ends the task unless it already ended. Returns whether it did
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn end(&self, end: End, summary: &str) -> bool {
+        self.end_inner(end, summary)
+    }
+
+    pub(crate) fn end_inner(&self, end: End, summary: &str) -> bool {
+        let mut st = self.lock();
+        if !st.status.active() {
+            return false;
+        }
+        // the steps under way end with the task, said before `done` (nothing is written after it)
+        st.last = None;
+        for id in std::mem::take(&mut st.in_flight) {
+            self.emit(&mut st, "step", json!({"id": id, "status": "stopped"}));
+        }
+        // and what the user said that the agent never got
+        for (id, _) in std::mem::take(&mut st.said) {
+            self.emit(&mut st, "note", json!({"id": id, "status": "undelivered"}));
+        }
+        st.status = Status::Ended(end);
+        st.ended = Some(now_ms());
+        if let Some((_, tx)) = st.confirm.take() {
+            let _ = tx.send(false);
+        }
+        let ok = end == End::Completed;
+        let stopped = matches!(end, End::Cancelled | End::Rejected);
+        self.emit(&mut st, "done", json!({"ok": ok, "stopped": stopped, "outcome": end.name(), "summary": summary}));
+        self.changed.notify_waiters();
+        true
+    }
+
+    /// The opener's lease went away
+    pub fn abandon(&self) {
+        self.end_inner(
+            End::Abandoned,
+            ictl_l10n::tr!(
+                "开这个任务的程序断开了，任务中断。已经做完的操作不会撤销。",
+                "The program that opened this task went away, so the task was interrupted. What was already done isn't undone."
+            ),
+        );
+    }
+
+    /// The agent saw the screen (an observation that succeeded): it may act again (`TaskState::recheck`)
+    pub fn observed(&self) {
+        self.lock().recheck = false;
+    }
+
+    /// Holds until the task runs; `Err` when it ended or the caller went away
+    pub async fn wait_running(&self, gone: &mut Option<oneshot::Receiver<()>>) -> Result<bool, Response> {
+        let mut waited = false;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.lock().status {
+                Status::Running => return Ok(waited),
+                Status::Ended(_) => return Err(refuse(ended_message())),
+                _ => {}
+            }
+            waited = true;
+            #[cfg(test)]
+            let _parked = self.test_sync.enter_park();
+            match gone {
+                Some(g) => tokio::select! {
+                    () = &mut notified => {}
+                    _ = g => return Err(cancelled()),
+                },
+                None => notified.await,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_parked(&self, min_waiters: usize, after_seq: u64) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.test_sync.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(seq) = self.test_sync.parked_since(min_waiters, after_seq) {
+                    return seq;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for task waiter to park")
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_waiting(&self, after_step: u64) -> u64 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.test_sync.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let st = self.lock();
+                    if st.status == Status::Waiting
+                        && let Some((step, _)) = st.confirm
+                        && step > after_step
+                    {
+                        return step;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for task confirmation step")
+    }
+
+    pub(super) fn thought(&self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        match st.last {
+            // arrived just after its step reached the daemon
+            Some((id, at, true, false)) if at.elapsed() < LATE_THOUGHT => {
+                st.last = Some((id, at, true, true));
+                self.emit(&mut st, "step", json!({"id": id, "thought": text}));
+            }
+            _ => st.thought = Some(text.to_owned()),
+        }
+    }
+
+    pub(super) fn begin_step(
+        &self,
+        st: &mut TaskState,
+        tool: &str,
+        args: &Value,
+        gesture: Option<Value>,
+        status: &str,
+    ) -> u64 {
+        let id = st.next_step;
+        st.next_step += 1;
+        let thought = st.thought.take();
+        st.last = Some((id, Instant::now(), true, thought.is_some()));
+        st.in_flight.push(id);
+        let mut d = json!({"id": id, "tool": tool, "args": args, "status": status});
+        if let Some(t) = thought {
+            d["thought"] = t.into();
+        }
+        if let Some(g) = gesture {
+            d["gesture"] = g;
+        }
+        self.emit(st, "step", d);
+        id
+    }
+
+    /// A tool call starts: waits while the task isn't running, then records it. What the user said meanwhile (`say`)
+    /// refuses a tool that acts, in the refusal; a tool that only looks goes ahead with it when the client shows it
+    /// (`steer`), else it waits for the next one that acts
+    pub(super) async fn step(
+        &self,
+        tool: &str,
+        args: &Value,
+        steer: bool,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Response {
+        let mut st = loop {
+            if let Err(r) = self.wait_running(gone).await {
+                return r;
+            }
+            let st = self.lock();
+            match st.status {
+                Status::Running => break st,
+                Status::Ended(_) => return refuse(ended_message()),
+                // paused or taken over between the wake-up and the lock: wait again
+                _ => continue,
+            }
+        };
+        let looks = super::tool_looks(tool);
+        // the answer goes to a caller still there: the user's messages are taken only for it
+        if !st.said.is_empty() && left(gone) {
+            return cancelled();
+        }
+        if !looks && let Some(r) = self.refuse_with_said(&mut st) {
+            return r;
+        }
+        let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running");
+        if tool == "iphone_tap_element" {
+            st.taps_by_text.push(id);
+        }
+        let said = if looks && steer { self.take_said(&mut st, Some(id), "attached") } else { Vec::new() };
+        Response::text(ictl_protocol::TaskStepGo { step: id, said }.text())
+    }
+
+    /// [`super::Still::Said`]: the refusal with the user's messages, taken now for the answer the caller returns.
+    /// `None` when there is nothing to take any more (taken by another request, or the task was paused meanwhile):
+    /// the caller checks again
+    pub fn said_refusal(&self, gone: &mut Option<oneshot::Receiver<()>>) -> Option<Response> {
+        let mut st = self.lock();
+        if st.status != Status::Running || st.said.is_empty() {
+            return None;
+        }
+        if left(gone) {
+            return Some(cancelled());
+        }
+        self.refuse_with_said(&mut st)
+    }
+
+    /// [`ictl_protocol::Request::TaskStepDone`] with `steer`: the user's messages that came while step `step`'s tool
+    /// ran, taken to go back with its result (logged as attached to it). Only while the task runs (paused or taken
+    /// over meanwhile, they wait for the next step) and for a caller still there
+    pub(super) fn said_with_result(&self, step: u64, gone: &mut Option<oneshot::Receiver<()>>) -> Vec<String> {
+        let mut st = self.lock();
+        if st.status != Status::Running || st.said.is_empty() || left(gone) {
+            return Vec::new();
+        }
+        self.take_said(&mut st, Some(step), "attached")
+    }
+
+    /// The user's messages waiting for the agent, now given to it: logged as delivered (`how`: `attached` to a step's
+    /// result, or `refused` with an action)
+    fn take_said(&self, st: &mut TaskState, step: Option<u64>, how: &str) -> Vec<String> {
+        let said = std::mem::take(&mut st.said);
+        for (id, _) in &said {
+            let mut d = json!({"id": id, "status": "delivered", "how": how});
+            if let Some(s) = step {
+                d["step"] = json!(s);
+            }
+            self.emit(st, "note", d);
+        }
+        said.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// An action of the task while the user's messages wait: refused, with them, before it does anything, so that a
+    /// correction ("not this account") comes before the action it is about. `None` when there are none
+    pub(super) fn refuse_with_said(&self, st: &mut TaskState) -> Option<Response> {
+        if st.said.is_empty() {
+            return None;
+        }
+        let said = self.take_said(st, None, "refused");
+        // what the agent said about the action it won't do now doesn't go with its next step
+        st.thought = None;
+        let head = ictl_l10n::tr!(
+            "这一步没有执行：用户在任务进行中补充了指令。先按用户的话调整计划，需要时重新看一下屏幕，再决定下一步：",
+            "This step wasn't done: the user added instructions while the task was running. Adjust your plan to them first, look at the screen again if needed, then decide the next step:"
+        );
+        Some(refuse(&format!("{head}\n{}", numbered(&said))))
+    }
+
+    /// A step's result
+    pub(super) fn step_done(&self, id: u64, ok: bool, ms: u64, text: &str, gesture_now: Option<Value>) {
+        let mut st = self.lock();
+        if let Some((last, at, _, th)) = st.last
+            && last == id
+        {
+            st.last = Some((last, at, false, th));
+        }
+        st.in_flight.retain(|&s| s != id);
+        // the user said no to going outside the scope: that's a choice, not something that went wrong
+        let declined = st.declined.iter().position(|&s| s == id).map(|i| st.declined.swap_remove(i)).is_some();
+        let status = match (ok, declined) {
+            (true, _) => "ok",
+            (false, true) => "rejected",
+            (false, false) => "error",
+        };
+        let mut d = json!({"id": id, "status": status, "ms": ms, "result": first_lines(text)});
+        // where iphone_tap_element tapped is only known now, from its result
+        let by_text = st.taps_by_text.iter().position(|&s| s == id).map(|i| st.taps_by_text.swap_remove(i));
+        let g = gesture_now
+            .or_else(|| (ok && by_text.is_some()).then(|| gesture("iphone_tap_element", &Value::Null, text)).flatten());
+        if let Some(g) = g {
+            d["gesture"] = g;
+        }
+        self.emit(&mut st, "step", d);
+    }
+
+    /// Shows a confirmation on the page and holds until the user answers, the task ends or the caller goes away.
+    /// Asks only while the task runs, like a step: a pause or takeover holds the question (it doesn't replace the
+    /// user's pause), and so does another question (one at a time, each answered on its own)
+    pub(super) async fn ask_user(&self, action: &str, detail: &str, gone: &mut Option<oneshot::Receiver<()>>) -> Asked {
+        let (mut rx, id) = loop {
+            if self.wait_running(gone).await.is_err() {
+                return if self.lock().status.active() { Asked::Gone } else { Asked::Ended };
+            }
+            let mut st = self.lock();
+            match st.status {
+                Status::Running => {}
+                Status::Ended(_) => return Asked::Ended,
+                // paused, taken over or asked again between the wake-up and the lock: wait again
+                _ => continue,
+            }
+            // the user said something since the agent decided to ask: the question may be out of date ("not that
+            // item"), so it isn't asked; the agent gets the messages and adjusts first. Not a rejection
+            if !st.said.is_empty() {
+                if left(gone) {
+                    return Asked::Gone;
+                }
+                if let Some(r) = self.refuse_with_said(&mut st) {
+                    return Asked::Said(r);
+                }
+            }
+            let args = json!({"action": action, "detail": detail});
+            let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting");
+            self.emit(&mut st, "confirm", json!({"step": id, "action": action, "detail": detail}));
+            let (tx, rx) = oneshot::channel();
+            st.confirm = Some((id, tx));
+            self.set_status(&mut st, Status::Waiting);
+            break (rx, id);
+        };
+        // a sender dropped without an answer isn't the user saying no: nothing to carry out either way
+        let answer = async {
+            match gone {
+                Some(g) => tokio::select! {
+                    a = &mut rx => a.ok(),
+                    _ = g => None,
+                },
+                None => (&mut rx).await.ok(),
+            }
+        };
+        let answer = match &self.unanswered {
+            Some(tx) => {
+                let mut answer = std::pin::pin!(answer);
+                tokio::select! {
+                    a = &mut answer => a,
+                    () = tokio::time::sleep(super::UNANSWERED_AFTER) => {
+                        self.tell_unanswered(tx, id, action);
+                        answer.await
+                    }
+                }
+            }
+            None => answer.await,
+        };
+        let mut st = self.lock();
+        st.last = None;
+        st.in_flight.retain(|&s| s != id);
+        let ended = !st.status.active();
+        let (asked, status, result) = match (answer, ended) {
+            (_, true) => (Asked::Ended, "stopped", ictl_l10n::tr!("任务已停止。", "The task was stopped.")),
+            (None, false) => {
+                // nobody waits for the answer any more: take the question off the page
+                if st.confirm.as_ref().is_some_and(|(waiting, _)| *waiting == id) {
+                    st.confirm = None;
+                }
+                (Asked::Gone, "stopped", ictl_l10n::tr!("调用方已取消，没有执行。", "The caller cancelled; not done."))
+            }
+            (Some(true), false) => {
+                (Asked::Approved, "ok", ictl_l10n::tr!("你同意了，继续执行。", "You approved; carrying on."))
+            }
+            (Some(false), false) => (
+                Asked::Rejected,
+                "rejected",
+                ictl_l10n::tr!("你拒绝了这一步，没有执行。", "You rejected this step; it wasn't done."),
+            ),
+        };
+        self.emit(&mut st, "step", json!({"id": id, "status": status, "result": result}));
+        if !ended && st.status == Status::Waiting {
+            self.set_status(&mut st, Status::Running);
+        }
+        asked
+    }
+
+    /// Step `id`'s question is still up after [`super::UNANSWERED_AFTER`]: told unless the user is at it meanwhile
+    /// (paused or took over: they are there, and the question waits for them on the page)
+    fn tell_unanswered(&self, tx: &tokio::sync::mpsc::UnboundedSender<super::Unanswered>, id: u64, action: &str) {
+        let st = self.lock();
+        let asking = st.status == Status::Waiting && st.confirm.as_ref().is_some_and(|(step, _)| *step == id);
+        drop(st);
+        if asking {
+            let _ = tx.send(super::Unanswered {
+                task: self.id.clone(),
+                title: self.title.clone(),
+                step: id,
+                action: action.to_owned(),
+            });
+        }
+    }
+
+    /// The agent asks before a sensitive action ([`ictl_protocol::Request::TaskConfirm`])
+    pub(super) async fn confirm(
+        &self,
+        action: &str,
+        detail: &str,
+        gone: &mut Option<oneshot::Receiver<()>>,
+    ) -> Response {
+        let action = action.trim();
+        if action.is_empty() {
+            return refuse(ictl_l10n::tr!("action 不能为空", "action can't be empty"));
+        }
+        match self.ask_user(action, detail, gone).await {
+            Asked::Approved => Response::text(ictl_l10n::tr!(
+                "用户同意了，继续执行这一步。",
+                "The user approved; go ahead with this step."
+            )),
+            Asked::Ended => refuse(ended_message()),
+            Asked::Gone => cancelled(),
+            Asked::Said(r) => r,
+            Asked::Rejected => {
+                self.lock().rejected = true;
+                refuse(ictl_l10n::tr!(
+                    "用户拒绝了这一步：不要执行，也不要换别的方式去做。停下来，说明没做这一步",
+                    "The user rejected this step: don't do it, and don't do it another way. Stop and say it wasn't done"
+                ))
+            }
+        }
+    }
+
+    pub(super) fn finish(&self, ok: bool, summary: &str) {
+        let rejected = self.lock().rejected;
+        let summary = summary.trim();
+        let end = match (rejected, ok) {
+            (true, _) => End::Rejected,
+            (false, true) => End::Completed,
+            (false, false) => End::Failed,
+        };
+        let fallback = match end {
+            End::Rejected => {
+                ictl_l10n::tr!(
+                    "你拒绝了一步操作，任务在那里停下了。",
+                    "You rejected a step, so the task stopped there."
+                )
+            }
+            End::Completed => {
+                ictl_l10n::tr!("任务结束了，agent 没有给出总结。", "The task ended without a summary from the agent.")
+            }
+            _ => ictl_l10n::tr!("任务没有完成。", "The task didn't finish."),
+        };
+        self.end_inner(end, if summary.is_empty() { fallback } else { summary });
+    }
+
+    /// The user's pause, resume and the like, for the daemon's own tests
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn control_as_user(&self, action: &str) -> Result<(), String> {
+        self.control(action, None, false, None, None)
+    }
+
+    /// `by`: who asked, for the log (a `control` event after the change); `text`: `say`'s message
+    pub(super) fn control(
+        &self,
+        action: &str,
+        step: Option<u64>,
+        approve: bool,
+        by: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<(), String> {
+        let mut st = self.lock();
+        if !st.status.active() {
+            return Err(ictl_l10n::tr!("任务已经结束", "The task has ended").into());
+        }
+        let mut what = json!({"action": action});
+        if let Some(by) = by.map(|b| b.trim().chars().take(80).collect::<String>()).filter(|b| !b.is_empty()) {
+            what["by"] = json!(by);
+        }
+        if action == "say" {
+            // whatever the task is doing: given with its next step, once it runs again
+            return self.say(&mut st, text, what.get("by").cloned());
+        }
+        match (action, st.status) {
+            ("pause", Status::Running) => self.set_status(&mut st, Status::Paused),
+            ("resume", Status::Paused) => self.set_status(&mut st, Status::Running),
+            // also while a step waits for the user: they may want to look or change something before answering; the
+            // question stays, to be answered under takeover or after handing back
+            ("takeover", Status::Running | Status::Paused | Status::Waiting) => {
+                self.set_status(&mut st, Status::Takeover)
+            }
+            ("handback", Status::Takeover) => {
+                st.recheck = true;
+                let back = if st.confirm.is_some() { Status::Waiting } else { Status::Running };
+                self.set_status(&mut st, back);
+            }
+            ("confirm", Status::Waiting | Status::Takeover) => match st.confirm.take() {
+                Some((waiting, tx)) if step.is_none_or(|s| s == waiting) => {
+                    what["step"] = json!(waiting);
+                    what["approve"] = json!(approve);
+                    let _ = tx.send(approve);
+                }
+                other => {
+                    st.confirm = other;
+                    return Err(ictl_l10n::tr!(
+                        "这一步已经不在等确认了",
+                        "That step is no longer waiting for confirmation"
+                    )
+                    .into());
+                }
+            },
+            ("stop", _) => {
+                let n = st.next_step - 1;
+                self.emit(&mut st, "control", what);
+                drop(st);
+                self.end_inner(
+                    End::Cancelled,
+                    &ictl_l10n::trf!(
+                        "在第 {n} 步停下了。已经做完的操作不会撤销。",
+                        "Stopped at step {n}. What was already done isn't undone."
+                    ),
+                );
+                return Ok(());
+            }
+            (a, s) => return Err(ictl_l10n::trf!("现在（{}）不能{a}", "Can't {a} now ({})", s.name())),
+        }
+        self.emit(&mut st, "control", what);
+        Ok(())
+    }
+}
+
+impl Task {
+    /// The user's message for the agent ([`Self::control`]'s `say`): kept until a step takes it, logged as a `note`
+    fn say(&self, st: &mut TaskState, text: Option<&str>, by: Option<Value>) -> Result<(), String> {
+        let text = text.map(str::trim).unwrap_or_default();
+        if text.is_empty() {
+            return Err(ictl_l10n::tr!("要说的话是空的", "The message is empty").into());
+        }
+        let max = ictl_protocol::MAX_SAY_CHARS;
+        if text.chars().count() > max {
+            return Err(ictl_l10n::trf!("一条最多 {max} 个字", "A message is at most {max} characters"));
+        }
+        if st.said.len() >= ictl_protocol::MAX_SAY_PENDING {
+            return Err(ictl_l10n::trf!(
+                "已经有 {} 条还没送到 AI：等它下一步拿走再发",
+                "{} messages are already waiting for the AI: send more once it has taken them",
+                st.said.len()
+            ));
+        }
+        st.last_note += 1;
+        let id = st.last_note;
+        st.said.push((id, text.to_owned()));
+        let mut d = json!({"id": id, "text": text, "status": "pending"});
+        if let Some(by) = by {
+            d["by"] = by;
+        }
+        self.emit(st, "note", d);
+        Ok(())
+    }
+}
+
+/// The caller of a request went away (`CallCtx::gone`)
+pub(super) fn left(gone: &mut Option<oneshot::Receiver<()>>) -> bool {
+    gone.as_mut().is_some_and(|g| g.try_recv().is_ok())
+}
+
+/// The user's messages, one numbered line each (a message's own line breaks kept, indented)
+fn numbered(said: &[String]) -> String {
+    said.iter()
+        .enumerate()
+        .map(|(i, s)| format!("{}. {}", i + 1, s.replace('\n', "\n   ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Where a step touches the screen, for the mark on the page: `{ kind, x, y, x2?, y2? }`.
+/// For `iphone_tap_element` it comes from the result text (`… @(x,y) WxH`)
+pub(super) fn gesture(tool: &str, args: &Value, result: &str) -> Option<Value> {
+    let f = |k: &str| args.get(k).and_then(Value::as_f64);
+    match tool {
+        "iphone_tap" => Some(json!({"kind": "tap", "x": f("x")?, "y": f("y")?})),
+        "iphone_long_press" => Some(json!({"kind": "long_press", "x": f("x")?, "y": f("y")?})),
+        "iphone_swipe" => {
+            Some(json!({"kind": "swipe", "x": f("from_x")?, "y": f("from_y")?, "x2": f("to_x")?, "y2": f("to_y")?}))
+        }
+        "iphone_tap_element" if !result.is_empty() => {
+            let first = result.lines().next()?;
+            let at = &first[first.find(" @(")? + 3..];
+            let (x, rest) = at.split_once(',')?;
+            let y = rest.split(')').next()?;
+            Some(json!({"kind": "tap", "x": x.trim().parse::<f64>().ok()?, "y": y.trim().parse::<f64>().ok()?}))
+        }
+        _ => None,
+    }
+}
+
+/// [`gesture`] for a request that no tool call announced
+pub(super) fn request_gesture(req: &Request) -> Option<Value> {
+    match req {
+        Request::Tap { x, y, .. } => Some(json!({"kind": "tap", "x": x, "y": y})),
+        Request::LongPress { x, y, .. } => Some(json!({"kind": "long_press", "x": x, "y": y})),
+        Request::Swipe { from, to, .. } => {
+            Some(json!({"kind": "swipe", "x": from.0, "y": from.1, "x2": to.0, "y2": to.1}))
+        }
+        _ => None,
+    }
+}
+
+fn first_lines(text: &str) -> String {
+    let mut out: Vec<&str> = text.lines().take(RESULT_LINES).collect();
+    if text.lines().count() > RESULT_LINES {
+        out.push("…");
+    }
+    out.join("\n")
+}

@@ -1,0 +1,36 @@
+[package]
+name = "ictl-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Apple ID、描述文件、签名（含 .xctest）"
+
+[dependencies]
+ictl-fs.workspace = true
+ictl-l10n.workspace = true
+plume_core.workspace = true
+plume_store.workspace = true
+omnisette.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+plist.workspace = true
+rsa.workspace = true
+x509-certificate.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+apple-codesign = { version = "0.29.0", default-features = false }
+chrono.workspace = true
+# 测试用 rsa::PrivateKey::new(&mut getrandom::SysRng, 2048) 生成临时开发私钥（rsa 0.10 依赖 rand_core 0.10 / getrandom 0.4）；按 D9 精确锁版本
+getrandom = { version = "=0.4.4", features = ["sys_rng"] }
+rustls.workspace = true
+tempfile.workspace = true

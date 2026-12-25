@@ -1,0 +1,46 @@
+[package]
+name = "ictl-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "守护进程：状态机、usbmuxd 看护、重签、通知、控制接口"
+
+[dependencies]
+libc.workspace = true
+ictl-fs.workspace = true
+ictl-imaging.workspace = true
+ictl-l10n.workspace = true
+ictl-webinspector.workspace = true
+ictl-ax.workspace = true
+ictl-ui.workspace = true
+ictl-device.workspace = true
+ictl-wda.workspace = true
+ictl-sign.workspace = true
+ictl-unlock.workspace = true
+ictl-protocol.workspace = true
+ictl-tasks.workspace = true
+ictl-video.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+ictl-device = { workspace = true, features = ["test-hooks"] }
+ictl-fs = { workspace = true, features = ["test-hooks"] }
+ictl-imaging = { workspace = true, features = ["test-hooks"] }
+ictl-tasks = { workspace = true, features = ["test-hooks"] }
+ictl-wda = { workspace = true, features = ["test-hooks"] }
+tempfile.workspace = true

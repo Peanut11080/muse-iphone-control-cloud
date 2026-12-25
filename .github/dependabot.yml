@@ -1,0 +1,24 @@
+# Dependencies are pinned to exact versions on purpose (docs/decisions.md D9): routine scheduled
+# version updates are disabled (open-pull-requests-limit: 0) while Dependabot security updates stay
+# enabled in repository settings, honoring the ignore rules below.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    ignore:
+      # git dependency on our fork (Derrors/idevice), pinned to a tag v<upstream>-<N>: moved by hand (docs/decisions.md D1)
+      - dependency-name: idevice
+      # git dependency on our fork (Derrors/jktcp), pinned to a tag v<upstream>-<N>: moved by hand (docs/decisions.md D25)
+      - dependency-name: jktcp
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 0
+    ignore:
+      # 这个 action 的版本号就是 Rust 工具链版本：@1.99.1 是开发/CI 用的版本，@1.89.0 是 MSRV（rust-version），
+      # 都是有意固定的，手动升级
+      - dependency-name: dtolnay/rust-toolchain

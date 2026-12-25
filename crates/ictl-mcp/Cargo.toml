@@ -1,0 +1,24 @@
+[package]
+name = "ictl-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "MCP stdio 服务（18 个 iphone_* 工具）"
+
+[dependencies]
+futures-core.workspace = true
+ictl-fs.workspace = true
+ictl-l10n.workspace = true
+ictl-protocol.workspace = true
+tokio.workspace = true
+rmcp.workspace = true
+http.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
