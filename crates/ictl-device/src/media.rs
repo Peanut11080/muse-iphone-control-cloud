@@ -1512,7 +1512,7 @@ mod tests {
     async fn subscribers_hear_when_the_stream_stops() {
         let (frames, _) = broadcast::channel::<ScreenFrame>(4);
         let (keyframe, _rx) = mpsc::unbounded_channel();
-        let feed = ScreenFeed { frames: frames.downgrade(), keyframe };
+        let feed = ScreenFeed { frames: frames.downgrade(), keyframe, last_key: Arc::new(std::sync::Mutex::new(None)) };
         let mut sub = feed.subscribe().expect("running");
         drop(frames);
         assert!(matches!(sub.recv().await, Err(broadcast::error::RecvError::Closed)));

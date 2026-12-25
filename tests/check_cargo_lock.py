@@ -16,7 +16,6 @@ LOCK = os.path.join(ROOT, "Cargo.lock")
 
 FORBIDDEN_CRATES = (
     "spake2",
-    "curve25519-dalek",
     "p256",
     "elliptic-curve",
     "apple-xar",
@@ -68,6 +67,13 @@ def main() -> int:
         versions = [v for n, v in packages if n == forbidden]
         if versions:
             violations.append(f"forbidden crate `{forbidden}` present in Cargo.lock: {versions}")
+
+    # RUSTSEC-2026-0620 affected curve25519-dalek < 5.0; 5.1.0 in the lockfile is fixed.
+    legacy_dalek = [
+        v for n, v in packages if n == "curve25519-dalek" and int(v.split(".")[0]) < 5
+    ]
+    if legacy_dalek:
+        violations.append(f"vulnerable legacy `curve25519-dalek` present in Cargo.lock: {legacy_dalek}")
 
     legacy_cb = [
         v for n, v in packages if n == "crypto-bigint" and (v.startswith("0.5.") or v.startswith("0.6."))

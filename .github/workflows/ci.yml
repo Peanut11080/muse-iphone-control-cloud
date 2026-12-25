@@ -8,3 +8,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libudev-dev
       - run: cargo check --workspace
+      - run: python3 tests/check_cargo_lock.py
+      - run: python3 tests/check_regression_cases.py
+      - run: cargo test --workspace --exclude ictl-daemon --locked

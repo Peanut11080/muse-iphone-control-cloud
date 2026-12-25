@@ -274,10 +274,10 @@ RemotePairing 协议本身不绑定链路层，但**建隧道分两步连接两�
   - 设备登记表（写入 `state.json` 或 `<root>/remote-pairing/targets.json`）：
     ```json
     {
-      "udid": "00008130-00AA00AA00AA00AA",
+      "udid": "00008130-00AA00AA00AA00AA"  // 虚构示例，非真实设备,
       "enabled": true,
       "discovery": "lan",
-      "direct_address": "100.64.0.12:49152",
+      "direct_address": "100.64.0.12:49152"  // 示例地址，非真实节点,
       "prefer_over_wifi_lockdown": false
     }
     ```
