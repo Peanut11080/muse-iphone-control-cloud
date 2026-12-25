@@ -22,11 +22,11 @@ Adapted from the open-source [iphone-control](https://github.com/Derrors/iphone-
 
 ## Verified environment
 
-- iPhone 15 Pro, iOS 27
+- iPhone 15 Pro (iOS 27.3)
 - Ubuntu 24.04 VPS, 1 core / 1 GB (Los Angeles)
 - Phone and VPS on the same Tailscale network, phone on Wi-Fi
 
-Anything beyond this is unverified.
+This is the tested configuration, not a minimum iOS requirement. Other iPhone models and iOS versions have not been verified.
 
 ## Performance (measured, not guaranteed)
 
