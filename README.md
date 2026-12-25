@@ -308,3 +308,22 @@ This project is functional, but it is not intended to claim universal or unrestr
 **Built for people who want Muse AI to control a real iPhone, without keeping a computer running 24/7.**
 
 Made with care, tested in real environments, and still improving.
+
+## 安装与配置示例（脱敏）
+
+```bash
+git clone https://github.com/Peanut11080/muse-iphone-control-cloud.git
+cd muse-iphone-control-cloud
+cargo build --release
+sudo install -m755 target/release/iphone-control /usr/bin/iphone-control
+```
+
+```ini
+# ~/.config/systemd/user/iphone-control.service.d/hevc.conf
+[Service]
+Environment=ICTL_LATEST_FRAME=1
+Environment=ICTL_DIRECT_IP=100.x.x.x
+Environment=ICTL_EXPECTED_UDID=<your-udid>
+```
+
+配对文件放 `/var/lib/iphone-control/rp-pairing.plist`（0600），不要提交到仓库。手机和服务器都加入同一 Tailscale 网络，手机连 Wi-Fi。
