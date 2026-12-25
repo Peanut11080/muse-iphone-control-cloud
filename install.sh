@@ -1,11 +1,8 @@
 #!/bin/sh
-# A source checkout has no release identity or trusted update keys. Release jobs
-# generate a standalone install.sh (packaging/release.py) containing both.
-cat >&2 <<'HELP'
-Download install.sh from your publisher's signed GitHub Release.
-For an upstream v0.2.0 script installation, the legacy installer is at
-https://raw.githubusercontent.com/Derrors/iphone-control/v0.2.0/install.sh
-Pass --version v0.2.0 to install that version, or --uninstall to remove it
-before migrating. If you used --prefix DIR, use the same prefix again.
-HELP
-exit 1
+# muse-iphone-control-cloud 源码构建安装（本项目版，非上游签名版）
+set -eu
+command -v cargo >/dev/null || { echo "需要 Rust/cargo: https://rustup.rs"; exit 1; }
+command -v ffmpeg >/dev/null || echo "警告: 未找到 ffmpeg，HEVC 截图将回退 PNG"
+cargo build --release
+sudo install -m755 target/release/iphone-control /usr/bin/iphone-control
+echo "已安装 /usr/bin/iphone-control。部署步骤见 docs/DEPLOYMENT.md"

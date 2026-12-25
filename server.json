@@ -1,19 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Derrors/iphone-control",
-  "title": "iphone-control",
-  "description": "Control real iPhones & iPads over USB or Wi-Fi (macOS & Linux). Single Rust binary, no Xcode.",
+  "name": "io.github.Peanut11080/muse-iphone-control-cloud",
+  "title": "muse-iphone-control-cloud",
+  "description": "Control a real iPhone from Muse AI via a cloud VPS and Tailscale. No computer left running.",
   "version": "0.5.3",
-  "websiteUrl": "https://derrors.github.io/iphone-control/en/",
-  "icons": [
-    {
-      "src": "https://derrors.github.io/iphone-control/logo.svg",
-      "mimeType": "image/svg+xml",
-      "sizes": ["any"]
-    }
-  ],
+  "websiteUrl": "https://github.com/Peanut11080/muse-iphone-control-cloud",
   "repository": {
-    "url": "https://github.com/Derrors/iphone-control",
+    "url": "https://github.com/Peanut11080/muse-iphone-control-cloud",
     "source": "github"
   }
 }

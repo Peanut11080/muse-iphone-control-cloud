@@ -1,9 +1,9 @@
 {
   "name": "iphone-control",
-  "description": "Official Claude Code plugin for iphone-control — operate real iPhones and iPads over USB or Wi-Fi",
+  "description": "Claude Code plugin for iphone-control — operate real iPhones and iPads over USB or Wi-Fi",
   "owner": {
-    "name": "Derrors",
-    "url": "https://github.com/Derrors"
+    "name": "Peanut11080",
+    "url": "https://github.com/Peanut11080"
   },
   "plugins": [
     {

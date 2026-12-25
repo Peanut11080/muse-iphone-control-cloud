@@ -1,0 +1,4 @@
+[Service]
+Environment=ICTL_LATEST_FRAME=1
+Environment=ICTL_DIRECT_IP=100.x.x.x
+Environment=ICTL_EXPECTED_UDID=<your-udid>

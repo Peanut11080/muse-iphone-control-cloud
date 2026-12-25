@@ -1,0 +1,9 @@
+{
+  // 脱敏示例：仅示意结构，按你的 tailnet 调整。ssh accept 是少一层防护的取舍，可改回 check。
+  "acls": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"] }
+  ],
+  "ssh": [
+    { "action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self"], "users": ["root"] }
+  ]
+}

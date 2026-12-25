@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through GitHub: **[Report a vulnerability](https://github.com/Derrors/iphone-control/security/advisories/new)** (Security tab → *Report a vulnerability*). Do not open a public issue for security problems. Reports in English or Chinese are both fine.
+Please report vulnerabilities privately through GitHub: **[Report a vulnerability](https://github.com/Peanut11080/muse-iphone-control-cloud/security/advisories/new)** (Security tab → *Report a vulnerability*). Do not open a public issue for security problems. Reports in English or Chinese are both fine.
 
 You can expect an acknowledgement within a week. Fixes go into the latest release; older versions are not patched while the project is at 0.x.
 
@@ -53,3 +53,7 @@ The data directory is `~/.local/share/iphone-control`. Everything runs as your r
 
 - The Developer Disk Image is downloaded at runtime from a community-maintained mirror (the same source pymobiledevice3 uses) unless you set `ICTL_DDI_URL` or `ICTL_DDI_DIR`. The phone verifies Apple's signature through personalization (TSS), so a tampered image will not mount.
 - The unsigned WebDriverAgent comes from Appium's official release (pinned version, sha256-checked) and is signed locally with your Apple ID.
+
+## 本项目安全模型
+
+三层独立：设备层 LTPK Pair-Verify 严格认证；网络层 Tailscale ACL；MCP 接口层无独立 endpoint 认证（Muse 经 SSH 运行 `iphone-control mcp --local` stdio，安全等于 SSH+tailnet）。敏感操作人工确认是对话约定，非 daemon 代码强制。daemon 当前以 root 运行。切勿提交配对文件/密钥/真实 IP/UDID，切勿将控制接口暴露公网。

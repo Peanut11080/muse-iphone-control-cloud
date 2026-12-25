@@ -3,6 +3,9 @@
 **English** | [简体中文](CHANGELOG.zh-CN.md)
 
 What changed in each release, one line per change. Versions follow [Semantic Versioning](https://semver.org/); while at 0.x a minor version may break things, so read *Upgrade notes* first.
+## muse-iphone-control-cloud 0.1.0 (2026-12-25)
+
+基于上游 iphone-control 0.5.3（commit 300074b）的云端改造首版：VPS 常驻 daemon + Tailscale、LTPK Pair-Verify 严格认证、HEVC 关键帧截图（2.5–3 秒，PNG 回退）、只读操作取消。部署见 docs/DEPLOYMENT.md，归属见 docs/UPSTREAM.md。
 
 ## [Unreleased]
 
