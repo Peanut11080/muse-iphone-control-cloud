@@ -136,7 +136,7 @@ fn receive(
                     }
                     // 没人订阅时照样解包、扫一遍 NAL（要记参数集、数帧回确认），但不复制成帧、不进广播队列（新订阅者会要关键帧，参数集补在它前面）
                     let watched = frames.receiver_count() > 0;
-                    if p.payload.len()>=3 { let t=(p.payload[0]>>1)&0x3f; let inner=if t==49 { p.payload[2]&0x3f } else if t==48 && p.payload.len()>=5 { (p.payload[4]>>1)&0x3f } else { t }; if t==48 { let mut off=2usize; while off+2<=p.payload.len() { let l=u16::from_be_bytes([p.payload[off],p.payload[off+1]]) as usize; if l==0 || off+2+l>p.payload.len() { tracing::info!("raw_ap bad_len off={off} l={l} total={}", p.payload.len()); break; } let st=(p.payload[off+2]>>1)&0x3f; tracing::info!("raw_ap sub_type={st} sub_len={l}"); off+=2+l; } } else if matches!(inner,16..=34) { tracing::info!("raw_nal outer={t} inner={inner} len={} marker={}", p.payload.len(), p.marker); } }
+                    if p.payload.len()>=3 { let t=(p.payload[0]>>1)&0x3f; let inner=if t==49 { p.payload[2]&0x3f } else if t==48 && p.payload.len()>=5 { (p.payload[4]>>1)&0x3f } else { t }; if t==48 { let mut off=2usize; while off+2<=p.payload.len() { let l=u16::from_be_bytes([p.payload[off],p.payload[off+1]]) as usize; if l==0 || off+2+l>p.payload.len() { tracing::debug!("raw_ap bad_len off={off} l={l} total={}", p.payload.len()); break; } let st=(p.payload[off+2]>>1)&0x3f; tracing::debug!("raw_ap sub_type={st} sub_len={l}"); off+=2+l; } } else if matches!(inner,16..=34) { tracing::debug!("raw_nal outer={t} inner={inner} len={} marker={}", p.payload.len(), p.marker); } }
                     for done in pipe.push(p.sequence_number, p.timestamp, p.marker, p.payload, watched) {
                         if let Some(ts) = done.ack_ts {
                             received = received.wrapping_add(1);
@@ -186,7 +186,7 @@ fn receive(
                 last_keyframe_ask = Some(Instant::now());
                 fir_seq = fir_seq.wrapping_add(1);
                 let ask = build_keyframe_request(our_ssrc, "iphone-control", media_ssrc, &[], fir_seq);
-                let r = video.send_to(device_port, ask).await; tracing::info!("pli_fir sent port={device_port} fir_seq={fir_seq} ok={} err={:?}", r.is_ok(), r.err());
+                let r = video.send_to(device_port, ask).await; tracing::debug!("pli_fir sent port={device_port} fir_seq={fir_seq} ok={} err={:?}", r.is_ok(), r.err());
             }
         }
     })
@@ -1061,7 +1061,7 @@ impl Assembler {
             self.current.clear();
             return None;
         }
-        tracing::info!("finish_frame key={key} has={has:?} vcl={vcl} first_slice={has_first_slice} watched={watched}"); if !has_first_slice {
+        tracing::debug!("finish_frame key={key} has={has:?} vcl={vcl} first_slice={has_first_slice} watched={watched}"); if !has_first_slice {
             // Missing the picture's leading slice (ITU-T H.265 §7.3.6.1 `first_slice_segment_in_pic_flag == 0`):
             // drop the incomplete frame without broadcasting or ACKing and request a fresh keyframe.
             self.current.clear();

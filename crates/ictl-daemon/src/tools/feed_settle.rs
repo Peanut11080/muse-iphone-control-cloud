@@ -626,7 +626,7 @@ impl LatestFrameCache {
         let _writer = AbortOnDrop(tokio::spawn(async move { let feed = feed_w;
             let mut need_key = true;
             if let Some(kf) = feed.last_keyframe() {
-                tracing::info!("latest_frame replay stored keyframe bytes={}", kf.data.len()); let _ = std::fs::write("/tmp/latest_keyframe.h265", &kf.data[..]);
+                tracing::debug!("latest_frame replay stored keyframe bytes={}", kf.data.len());
                 if ictl_video::hevc::write_frame(&mut stdin, &kf.data).await.is_ok() { need_key = false; }
             }
             let t0 = Instant::now();
@@ -649,11 +649,11 @@ impl LatestFrameCache {
                             while i + 4 < d.len() {
                                 if d[i]==0 && d[i+1]==0 && d[i+2]==0 && d[i+3]==1 { hist[((d[i+4]>>1)&0x3f) as usize]+=1; i+=4; } else { i+=1; }
                             }
-                            tracing::info!("latest_frame nal_hist frame_bytes={} vps={} sps={} pps={} idr={} cra={} bla={} trail={}", d.len(), hist[32], hist[33], hist[34], hist[19]+hist[20], hist[21], hist[16]+hist[17]+hist[18], hist[0]+hist[1]);
+                            tracing::debug!("latest_frame nal_hist frame_bytes={} vps={} sps={} pps={} idr={} cra={} bla={} trail={}", d.len(), hist[32], hist[33], hist[34], hist[19]+hist[20], hist[21], hist[16]+hist[17]+hist[18], hist[0]+hist[1]);
                         }
                         if frame.key { wc.2.fetch_add(1, Ordering::Relaxed); }
                         if wc.0.load(Ordering::Relaxed) % 30 == 1 {
-                            tracing::info!("latest_frame diag t={}ms rx_frames={} rx_bytes={} keyframes={} written={}", t0.elapsed().as_millis(), wc.0.load(Ordering::Relaxed), wc.1.load(Ordering::Relaxed), wc.2.load(Ordering::Relaxed), wc.3.load(Ordering::Relaxed));
+                            tracing::debug!("latest_frame diag t={}ms rx_frames={} rx_bytes={} keyframes={} written={}", t0.elapsed().as_millis(), wc.0.load(Ordering::Relaxed), wc.1.load(Ordering::Relaxed), wc.2.load(Ordering::Relaxed), wc.3.load(Ordering::Relaxed));
                         }
                         if need_key && !frame.key && last_key_req.elapsed() > Duration::from_millis(300) { feed.request_keyframe(); last_key_req = Instant::now(); }
                         need_key = false;
@@ -679,7 +679,7 @@ impl LatestFrameCache {
                             let frame: Vec<u8> = buf.drain(..end).collect();
                             if frame.starts_with(&[0xFF, 0xD8]) {
                                 seq += 1;
-                                tracing::info!("latest_frame decoded seq={seq} bytes={}", frame.len());
+                                tracing::debug!("latest_frame decoded seq={seq} bytes={}", frame.len());
                                 let _ = tx.send(Some((seq, Instant::now(), Arc::new(frame))));
                             }
                         }
@@ -687,7 +687,7 @@ impl LatestFrameCache {
                 }
             }
         }));
-        tracing::info!("latest_frame cache started (5 fps, q3, cap 3MiB)");
+        tracing::debug!("latest_frame cache started (5 fps, q3, cap 3MiB)");
         Some(Self { feed, slot, _writer, _reader, _stderr })
     }
     /// Fresh frame (age <= 500 ms) as (seq, age_ms, jpeg); None => caller uses PNG.
