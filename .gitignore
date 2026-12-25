@@ -27,3 +27,7 @@ THIRD_PARTY_LICENSES.html
 
 # macOS Finder metadata
 .DS_Store
+
+# 配对文件与日志，绝不进仓库
+*pairing*.plist
+*.log
