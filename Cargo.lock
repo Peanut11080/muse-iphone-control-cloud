@@ -1764,6 +1764,7 @@ dependencies = [
  "ictl-ax",
  "ictl-fs",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-types",
  "ictl-ui",
  "ictl-webinspector",

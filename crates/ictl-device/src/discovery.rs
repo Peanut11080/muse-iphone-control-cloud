@@ -710,7 +710,7 @@ fn try_attach(shared: &Arc<Shared>, k: &str) {
     let Some(pairing) = t.pairing.clone() else { return };
     let mut raw_cands =
         candidates(shared.lock_adverts().values(), (&pairing.host_id, &pairing.wifi_mac_address), t.reached);
-    if let Ok(direct) = std::env::var("ICTL_DIRECT_IP") {
+    if let Ok(direct) = std::env::var(ictl_protocol::env::DIRECT_IP) {
         if let Ok(ip) = direct.trim().parse::<IpAddr>() {
             let addr = SocketAddr::new(ip, 0);
             if !raw_cands.contains(&addr) { raw_cands.insert(0, addr); }

@@ -31,6 +31,8 @@ use idevice::tcp::handle::AdapterHandle;
 use idevice::{RsdService, lockdown::LockdownClient};
 use tokio::net::TcpStream;
 
+use ictl_protocol::env;
+
 use crate::{DeviceError, Result};
 
 const MTU: u16 = 1280;
@@ -40,14 +42,14 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn addr() -> Option<SocketAddr> {
-    if let Ok(v) = std::env::var("ICTL_RP_ADDR") {
+    if let Ok(v) = std::env::var(env::RP_ADDR) {
         if let Ok(a) = v.trim().parse::<SocketAddr>() {
             return Some(a);
         }
     }
-    let ip = std::env::var("ICTL_DIRECT_IP").ok()?;
+    let ip = std::env::var(env::DIRECT_IP).ok()?;
     let ip = ip.trim().parse::<std::net::IpAddr>().ok()?;
-    let port = std::env::var("ICTL_RP_PORT")
+    let port = std::env::var(env::RP_PORT)
         .ok()
         .and_then(|v| v.trim().parse::<u16>().ok())
         .unwrap_or(49152);
@@ -59,13 +61,13 @@ pub fn enabled() -> bool {
 }
 
 fn pairing_path() -> PathBuf {
-    std::env::var_os("ICTL_RP_PAIRING_FILE")
+    std::env::var_os(env::RP_PAIRING_FILE)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/iphone-control/rp-pairing.plist"))
 }
 
 fn host_name() -> String {
-    std::env::var("ICTL_RP_HOST").unwrap_or_else(|_| "iphone-control".to_string())
+    std::env::var(env::RP_HOST).unwrap_or_else(|_| "iphone-control".to_string())
 }
 
 /// Step-by-step RP diagnostics. tracing goes to stderr (the systemd journal for the
@@ -74,7 +76,7 @@ fn host_name() -> String {
 /// `ICTL_RP_LOG` overrides the path; `ICTL_RP_LOG=off` disables the file.
 pub fn log(msg: &str) {
     tracing::info!("RemotePairing: {msg}");
-    let path = match std::env::var("ICTL_RP_LOG") {
+    let path = match std::env::var(env::RP_LOG) {
         Ok(v) if v == "off" => return,
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
         _ => pairing_path()
@@ -332,7 +334,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
         handshake.properties.get("ProductType").and_then(|v| v.as_string()).unwrap_or("?"),
         handshake.properties.get("OSVersion").and_then(|v| v.as_string()).unwrap_or("?"),
     ));
-    if let Ok(expected) = std::env::var("ICTL_EXPECTED_UDID") {
+    if let Ok(expected) = std::env::var(env::EXPECTED_UDID) {
         let expected = expected.trim();
         if !expected.is_empty()
             && !rsd_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(expected))

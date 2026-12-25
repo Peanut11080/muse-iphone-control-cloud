@@ -10,9 +10,9 @@
 /// What a variable is for, which says where it is documented
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// The user's setting: on the configuration page (website/guide/configuration.md, and the English one)
+    /// The user's setting: documented in docs/DEPLOYMENT.md (appendix)
     Setting,
-    /// Where notifications go: on the notifications page
+    /// Where notifications go: documented in docs/DEPLOYMENT.md (appendix)
     Notify,
     /// Set by this program for a command it starts (`task run`, the control page's agent), read by
     /// `iphone-control` inside it
@@ -70,6 +70,24 @@ pub const DISPLAY: &str = "IPHONE_CONTROL_DISPLAY";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
 pub const DEV_TOOLS: &str = "IPHONE_CONTROL_DEV_TOOLS";
+
+// cloud / RemotePairing direct transport (docs/DEPLOYMENT.md)
+/// `1`: HEVC latest-keyframe screenshots, falling back to PNG on decode failure; off by default
+pub const LATEST_FRAME: &str = "ICTL_LATEST_FRAME";
+/// The phone's tailnet address for the RemotePairing direct transport
+pub const DIRECT_IP: &str = "ICTL_DIRECT_IP";
+/// The phone's `_remotepairing._tcp` endpoint as `ip:port` (alternative to DIRECT_IP + RP_PORT)
+pub const RP_ADDR: &str = "ICTL_RP_ADDR";
+/// RemotePairing port with DIRECT_IP; default 49152
+pub const RP_PORT: &str = "ICTL_RP_PORT";
+/// Where the RpPairingFile lives (default `/var/lib/iphone-control/rp-pairing.plist`, written 0600)
+pub const RP_PAIRING_FILE: &str = "ICTL_RP_PAIRING_FILE";
+/// Host name shown to the phone during pairing (default `iphone-control`)
+pub const RP_HOST: &str = "ICTL_RP_HOST";
+/// RemotePairing diagnostics log path; `off` disables the file
+pub const RP_LOG: &str = "ICTL_RP_LOG";
+/// Expected device UDID cross-checked against the tunnel endpoint; unset only logs, not fail-closed
+pub const EXPECTED_UDID: &str = "ICTL_EXPECTED_UDID";
 
 // notifications
 pub const TG_BOT_TOKEN: &str = "TG_BOT_TOKEN";
@@ -142,6 +160,14 @@ pub const ALL: &[Var] = &[
     var(DISPLAY, Kind::Setting, true),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
+    var(LATEST_FRAME, Kind::Setting, true),
+    var(DIRECT_IP, Kind::Setting, true),
+    var(RP_ADDR, Kind::Setting, false),
+    var(RP_PORT, Kind::Setting, true),
+    var(RP_PAIRING_FILE, Kind::Setting, false),
+    var(RP_HOST, Kind::Setting, false),
+    var(RP_LOG, Kind::Setting, false),
+    var(EXPECTED_UDID, Kind::Setting, true),
     var(TG_BOT_TOKEN, Kind::Notify, true),
     var(TG_CHAT_ID, Kind::Notify, true),
     var(BARK_SERVER, Kind::Notify, true),
@@ -316,15 +342,13 @@ mod tests {
             }
             on_page
         };
-        for page in ["website/guide/configuration.md", "website/en/guide/configuration.md"] {
-            let on_page = check(page, &[Kind::Setting]);
-            // a mention of the task's variables, given to `task run`'s command, is fine on this page too
-            for name in on_page {
-                assert!(known().contains(name.as_str()), "{page} mentions {name}, which isn't in env::ALL");
-            }
-        }
-        for page in ["website/guide/notifications.md", "website/en/guide/notifications.md"] {
-            check(page, &[Kind::Notify]);
+        // The website configuration/notifications pages were removed with the cloud fork;
+        // docs/DEPLOYMENT.md's appendix is the configuration reference now.
+        let page = "docs/DEPLOYMENT.md";
+        let on_page = check(page, &[Kind::Setting, Kind::Notify]);
+        // a mention of the task's variables, given to `task run`'s command, is fine on this page too
+        for name in on_page {
+            assert!(known().contains(name.as_str()), "{page} mentions {name}, which isn't in env::ALL");
         }
         check("docs/dev/release-updates.md", &[Kind::Build]);
         let template = read("packaging/env.example");

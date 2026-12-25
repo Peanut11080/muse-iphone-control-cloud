@@ -608,7 +608,7 @@ pub(crate) struct LatestFrameCache {
     _stderr: AbortOnDrop,
 }
 pub(crate) fn latest_frame_enabled() -> bool {
-    std::env::var("ICTL_LATEST_FRAME").is_ok_and(|v| v == "1")
+    std::env::var(ictl_protocol::env::LATEST_FRAME).is_ok_and(|v| v == "1")
 }
 impl LatestFrameCache {
     pub(crate) fn spawn(feed: ScreenFeed) -> Option<Self> {

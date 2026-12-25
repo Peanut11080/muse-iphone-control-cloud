@@ -19,6 +19,7 @@ ictl-ax.workspace = true
 ictl-types.workspace = true
 ictl-ui.workspace = true
 ictl-l10n.workspace = true
+ictl-protocol.workspace = true
 ictl-webinspector.workspace = true
 idevice.workspace = true
 tokio.workspace = true
