@@ -1,0 +1,178 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ictl-types",
+    "crates/ictl-imaging",
+    "crates/ictl-ax",
+    "crates/ictl-fs",
+    "crates/ictl-ui",
+    "crates/ictl-device",
+    "crates/ictl-wda",
+    "crates/ictl-protocol",
+    "crates/ictl-tasks",
+    "crates/ictl-l10n",
+    "crates/ictl-webinspector",
+    "crates/ictl-sign",
+    "crates/ictl-unlock",
+    "crates/ictl-daemon",
+    "crates/ictl-mcp",
+    "crates/ictl-video",
+    "crates/ictl-update",
+    "crates/ictl-viewer",
+    "apps/iphone-control",
+]
+# vendor/ 下是 Impactor 的组件（MPL-2.0 / MIT），作为路径依赖使用，但不算本 workspace 成员：
+# 不对它们跑 clippy/test，也不把它们的 lint 当成本项目的问题。
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.5.3"
+edition = "2024"
+# uuid 1.29 要求 1.89（rmcp 3.10、rcgen 0.14、sha2 0.11、zip 9.5 要求 1.88）；Impactor/idevice 用 edition 2024
+rust-version = "1.89"
+license = "MIT"
+publish = false
+repository = "https://github.com/Derrors/iphone-control"
+homepage = "https://github.com/Derrors/iphone-control"
+
+# 全部锁精确版本：idevice 0.2.0 之前每个小版本都可能有破坏性变更（见 docs/decisions.md D9）
+[workspace.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "ring",
+    "usbmuxd",
+    "pair",
+    "amfi",
+    "afc",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "core_device",
+    "display_stream",
+    "cryptexd",
+    "mobile_image_mounter",
+    "tss",
+    "installation_proxy",
+    "springboardservices",
+    "misagent",
+    "xctest",
+    # developer tools (IPHONE_CONTROL_DEV_TOOLS): os_trace logs, crash reports
+    "os_trace_relay",
+    "crashreportcopymobile",
+    # Wi-Fi phones found without usbmuxd (ictl-device's discovery): Bonjour auth tags and lockdown's heartbeat
+    "mdns",
+    "heartbeat",
+    "remote_pairing",
+] }
+# transport-streamable-http-server：控制台的 /mcp（MCP over HTTP）
+rmcp = { version = "=3.15.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+# Already in the dependency tree via `rmcp` / `tokio-stream`; needed to implement `SessionManager` wrapper.
+futures-core = "=0.3.34"
+http = "=1.6.0"
+http-body-util = "=0.1.5"
+# the viewer's HTTP/1.1 server (already in the tree through reqwest and rmcp)
+hyper = { version = "=1.13.1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+http-body = "=1.1.0"
+tokio-util = { version = "=0.7.20", default-features = false }
+bytes = "=1.12.2"
+# Explicit feature set (the former `"full"` without `"parking_lot"`, which nothing in the workspace uses).
+tokio = { version = "=1.54.2", default-features = false, features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+# rustls-no-provider：不编进 aws-lc-rs（C 代码，编译慢、体积大）；idevice/plume_core 用 ring，入口处显式装 ring 为默认 provider
+reqwest = { version = "=0.13.5", default-features = false, features = ["form", "rustls-no-provider"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring"] }
+# 控制台的 HTTPS（viewer --lan）：两者已经在依赖树里（idevice、reqwest、plume_core），同样只用 ring
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+# Bonjour browsing for Wi-Fi phones where usbmuxd lists none (Linux); pure Rust, no mDNS daemon needed
+mdns-sd = { version = "=0.23.0", default-features = false }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem"] }
+quick-xml = "=0.42.0"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+# Already in the dependency tree via `image`; used directly for streaming STRIP_16 PNG decode
+png = "=0.18.1"
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+clap_complete = "=4.6.12"
+console = "=0.16.8"
+termion = "=4.0.6"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+base64 = "=0.23.1"
+anyhow = "=1.0.105"
+plist = "=1.10.5"
+uuid = { version = "=1.29.3", features = ["v4"] }
+# 和 plume_core 同一份：比对证书和本机签名私钥的公钥（ictl-sign）
+rsa = "=0.10.0"
+x509-certificate = "=0.24.0"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
+regex = "=1.13.2"
+libc = "=0.2.191"
+sha2 = "=0.11.3"
+semver = "=1.0.28"
+tempfile = "=3.27.0"
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
+flate2 = "=1.1.11"
+ring = "=0.17.14"
+# Already in the dependency tree via crypto crates; single audited constant-time equality shared by daemon and viewer.
+subtle = "=2.6.1"
+tar = { version = "=0.4.47", default-features = false }
+
+# vendored Impactor 组件（见 THIRD_PARTY.md）
+plume_core = { path = "vendor/plume_core" }
+plume_store = { path = "vendor/plume_store" }
+omnisette = { path = "vendor/omnisette", default-features = false, features = ["remote-anisette", "remote-anisette-v3"] }
+
+ictl-types = { path = "crates/ictl-types" }
+ictl-imaging = { path = "crates/ictl-imaging" }
+ictl-ax = { path = "crates/ictl-ax" }
+ictl-fs = { path = "crates/ictl-fs" }
+ictl-ui = { path = "crates/ictl-ui" }
+ictl-device = { path = "crates/ictl-device" }
+ictl-wda = { path = "crates/ictl-wda" }
+ictl-protocol = { path = "crates/ictl-protocol" }
+ictl-tasks = { path = "crates/ictl-tasks" }
+ictl-l10n = { path = "crates/ictl-l10n" }
+ictl-webinspector = { path = "crates/ictl-webinspector" }
+ictl-sign = { path = "crates/ictl-sign" }
+ictl-unlock = { path = "crates/ictl-unlock" }
+ictl-daemon = { path = "crates/ictl-daemon" }
+ictl-mcp = { path = "crates/ictl-mcp" }
+ictl-video = { path = "crates/ictl-video" }
+ictl-update = { path = "crates/ictl-update" }
+ictl-viewer = { path = "crates/ictl-viewer" }
+
+# Impactor 给 apple-codesign 0.29.0 打的权限补丁（0o755）。作为 git 依赖引用 Impactor 时
+# 它自己的 [patch] 不生效，所以这里 vendor 打过补丁的副本（docs/decisions.md D6）。
+[patch.crates-io]
+apple-codesign = { path = "vendor/apple-codesign" }
+# idevice / jktcp 用我们维护的 fork（Derrors/idevice、Derrors/jktcp），按 v<上游版本>-<N> 打 tag 发版。
+# idevice 临时 vendor 一份（基于 tag v0.1.68-9）：只加了 Pair-Verify TOFU 迁移入口
+# validate_pairing_tofu（旧格式 .rppair 无 peer 固定字段时学 peer 身份），其余与 fork 一致。
+idevice = { path = "vendor/idevice" }
+jktcp = { git = "https://github.com/Derrors/jktcp", tag = "v0.1.8-3" }
+
+# 测试里现场生成 RSA 密钥（ictl-sign）：不开优化的话大数运算要十几秒（rsa 0.10 用 crypto-bigint + crypto-primes）
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
