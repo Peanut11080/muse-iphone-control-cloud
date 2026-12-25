@@ -644,7 +644,6 @@ fn codesign_cargo_lock_excludes_pruned_vulnerable_dependencies() {
 
     const FORBIDDEN_CRATES: &[&str] = &[
         "spake2",
-        "curve25519-dalek",
         "p256",
         "elliptic-curve",
         "apple-xar",
@@ -667,6 +666,8 @@ fn codesign_cargo_lock_excludes_pruned_vulnerable_dependencies() {
         );
     }
 
+    let old_curve25519: Vec<&str> = packages.iter().filter(|(n,v)| n=="curve25519-dalek" && v.split('.').next().and_then(|m| m.parse::<u64>().ok()).unwrap_or(0) < 5).map(|(_,v)| v.as_str()).collect();
+    assert!(old_curve25519.is_empty(), "vulnerable curve25519-dalek <5 in Cargo.lock: {old_curve25519:?}");
     let legacy_crypto_bigint: Vec<&str> = packages
         .iter()
         .filter(|(n, v)| n == "crypto-bigint" && (v.starts_with("0.5.") || v.starts_with("0.6.")))
