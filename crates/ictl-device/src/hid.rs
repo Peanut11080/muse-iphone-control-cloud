@@ -1835,3 +1835,248 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod independent_revoke_race_tests {
+    use super::*;
+    use std::future::poll_fn;
+    use std::task::Poll;
+    use std::pin::Pin;
+    use tokio::io::{AsyncRead, ReadBuf, DuplexStream};
+    async fn drain_now(s: &mut DuplexStream) -> usize {
+        let mut total = 0;
+        loop {
+            let mut buf = [0u8; 65536];
+            let n = poll_fn(|cx| {
+                let mut read = ReadBuf::new(&mut buf);
+                match Pin::new(&mut *s).poll_read(cx, &mut read) {
+                    Poll::Ready(Ok(())) => Poll::Ready(read.filled().len()),
+                    Poll::Ready(Err(e)) => panic!("mock peer read: {e}"),
+                    Poll::Pending => Poll::Ready(0),
+                }
+            }).await;
+            if n == 0 { return total; }
+            total += n;
+        }
+    }
+    #[tokio::test(start_paused=true)]
+    async fn revoke_while_waiting_indigo_must_not_start_key() {
+        let (mut h, _touch_peer, mut indigo_peer) = HidSession::for_test(
+            ScreenSize {width:393.,height:852.}, 1).await;
+        let ticket=rp::LeaseTicket::isolated_for_test();
+        h.lease=Some(ticket.clone());
+        let handshake=drain_now(&mut indigo_peer).await;
+        h.indigo_ready_at=Some(tokio::time::Instant::now()+INDIGO_SETTLE);
+        let mut press=Box::pin(h.press(Button::VolumeUp));
+        tokio::select! { biased; r=&mut press=>panic!("no wait: {r:?}"), _=tokio::task::yield_now()=>{} }
+        let before=drain_now(&mut indigo_peer).await;
+        assert_eq!(before,0,"unexpected wire bytes before revoke");
+        ticket.revoke_for_test();
+        tokio::time::advance(INDIGO_SETTLE).await;
+        let outcome=press.await;
+        let after=drain_now(&mut indigo_peer).await;
+        println!("REVOKE_RACE handshake_bytes={handshake} before_revoke={before} after_revoke={after} outcome={outcome:?}");
+        assert_eq!(after,0,"new HID key bytes after revoke during settle");
+        assert!(outcome.is_err());
+    }
+
+    struct Recorder {
+        events: Vec<(u8,u16,u16)>,
+        fail_release: bool,
+    }
+    impl TouchSender for Recorder {
+        async fn send_touch(&mut self, state:u8,x:u16,y:u16)->Result<()> {
+            self.events.push((state,x,y));
+            if self.fail_release && state==TOUCHSCREEN_STATE_RELEASE {
+                return Err(DeviceError::Idevice("simulated release transport failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused=true)]
+    async fn revoke_during_last_drag_delay_must_not_send_final_contact() {
+        let ticket=rp::LeaseTicket::isolated_for_test();
+        let lease=Some(ticket.clone());
+        let mut recovery=InputRecovery::default();
+        let mut peer=Recorder{events:vec![],fail_release:false};
+        let mut drag=Box::pin(send_drag_samples(&mut recovery,(100,200),(500,600),1,Duration::from_millis(100),&mut peer,&lease));
+        tokio::select! { biased; r=&mut drag=>panic!("no sleep: {r:?}"), _=tokio::task::yield_now()=>{} }
+        ticket.revoke_for_test();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let outcome=drag.await;
+        println!("REVOKE_RACE final_drag events={:?} outcome={outcome:?}",peer.events);
+        assert_eq!(peer.events.iter().filter(|e|e.0==TOUCHSCREEN_STATE_CONTACT).count(),1,"new final contact after revoke");
+        assert!(outcome.is_err());
+    }
+
+    #[tokio::test(start_paused=true)]
+    async fn revoke_drag_release_failure_must_keep_last_contact() {
+        let ticket=rp::LeaseTicket::isolated_for_test();
+        let lease=Some(ticket.clone());
+        let mut recovery=InputRecovery::default();
+        let mut peer=Recorder{events:vec![],fail_release:true};
+        let mut drag=Box::pin(send_drag_samples(&mut recovery,(100,200),(500,600),4,Duration::from_millis(100),&mut peer,&lease));
+        tokio::select! { biased; r=&mut drag=>panic!("no sleep: {r:?}"), _=tokio::task::yield_now()=>{} }
+        ticket.revoke_for_test();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let outcome=drag.await;
+        println!("REVOKE_RACE failed_release events={:?} retained_contact={:?} outcome={outcome:?}",peer.events,recovery.contact);
+        assert_eq!(peer.events.last(),Some(&(TOUCHSCREEN_STATE_RELEASE,100,200)),"release must use last contact coordinate");
+        assert_eq!(recovery.contact,Some((100,200)),"failed release must retain recovery information");
+        assert!(outcome.is_err());
+    }
+}
+
+#[cfg(test)]
+mod independent_inflight_modifier_boundary {
+    use super::*;
+
+    struct RevokeOnModifier {
+        ticket: rp::LeaseTicket,
+        events: Vec<(u64, bool, bool)>,
+    }
+    impl KeySender for RevokeOnModifier {
+        async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
+            let down = matches!(state, ButtonState::Down);
+            self.events.push((usage, down, self.ticket.is_valid()));
+            if usage == KEY_LEFT_SHIFT && down {
+                // A completed modifier write can span revocation. Model the boundary
+                // before the caller starts its next write, not bytes already in flight.
+                tokio::task::yield_now().await;
+                self.ticket.revoke_for_test();
+            }
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn revoke_after_modifier_down_must_not_begin_character() {
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        let mut sender = RevokeOnModifier { ticket: ticket.clone(), events: vec![] };
+        let mut held_modifier = None;
+        let result = send_chords_with_lease(&mut held_modifier, vec![(KEY_V, Some(KEY_LEFT_SHIFT))],
+            Duration::ZERO, &mut sender, &Some(ticket)).await;
+        println!("MODIFIER_REVOKE events={:?} result={result:?} held={held_modifier:?}", sender.events);
+        assert!(!sender.events.iter().any(|&(usage, down, valid)| usage == KEY_V && down && !valid),
+            "started a new character Down after revocation, not modifier release cleanup");
+        assert!(result.is_err(), "revoked sequence reported success");
+        assert_eq!(held_modifier, None, "modifier cleanup must complete");
+    }
+}
+
+#[cfg(test)]
+mod independent_modifier_boundary_matrix {
+    use super::*;
+
+    struct Peer {
+        ticket: rp::LeaseTicket,
+        revoke_on: Option<(u64, bool)>,
+        fail_up: Option<u64>,
+        events: Vec<(u64, bool, bool)>,
+    }
+    impl Peer {
+        fn new(revoke_on: Option<(u64, bool)>, fail_up: Option<u64>) -> Self {
+            Self { ticket: rp::LeaseTicket::isolated_for_test(), revoke_on, fail_up, events: vec![] }
+        }
+        fn assert_no_new_down(&self) {
+            assert!(!self.events.iter().any(|&(_, down, valid)| down && !valid),
+                "new Down after revoke: {:?}", self.events);
+        }
+    }
+    impl KeySender for Peer {
+        async fn send_key(&mut self, usage: u64, state: ButtonState) -> Result<()> {
+            let down = matches!(state, ButtonState::Down);
+            self.events.push((usage, down, self.ticket.is_valid()));
+            if self.revoke_on == Some((usage, down)) {
+                tokio::task::yield_now().await;
+                self.ticket.revoke_for_test();
+            }
+            if !down && self.fail_up == Some(usage) {
+                return Err(DeviceError::Idevice("mock modifier release failed".into()));
+            }
+            Ok(())
+        }
+    }
+    async fn run_shift_or_option(modifier: u64, peer: &mut Peer, held: &mut Option<u64>) -> Result<()> {
+        let lease = Some(peer.ticket.clone());
+        send_chords_with_lease(held, vec![(KEY_V, Some(modifier))], Duration::ZERO, peer, &lease).await
+    }
+    async fn run_command(peer: &mut Peer, held: &mut Option<u64>) -> Result<()> {
+        let _lease = Some(peer.ticket.clone());
+        send_command_shortcut_with(held, KEY_V, peer , &_lease).await
+    }
+
+    async fn check_modifier_gate(modifier: u64, fail_release: bool, command: bool) {
+        let mut peer = Peer::new(Some((modifier, true)), fail_release.then_some(modifier));
+        let mut held = None;
+        let result = if command { run_command(&mut peer, &mut held).await }
+                     else { run_shift_or_option(modifier, &mut peer, &mut held).await };
+        println!("MOD_GATE modifier={modifier} fail_release={fail_release} events={:?} retained={held:?} result={result:?}", peer.events);
+        peer.assert_no_new_down();
+        assert_eq!(peer.events, vec![(modifier, true, true), (modifier, false, false)]);
+        assert!(result.is_err());
+        assert_eq!(held, fail_release.then_some(modifier));
+    }
+
+    #[tokio::test]
+    async fn shift_revoke_after_modifier_down_blocks_character() { check_modifier_gate(KEY_LEFT_SHIFT, false, false).await; }
+    #[tokio::test]
+    async fn option_revoke_after_modifier_down_blocks_character() { check_modifier_gate(KEY_LEFT_ALT, false, false).await; }
+    #[tokio::test]
+    async fn shift_release_failure_retains_recovery() { check_modifier_gate(KEY_LEFT_SHIFT, true, false).await; }
+    #[tokio::test]
+    async fn option_release_failure_retains_recovery() { check_modifier_gate(KEY_LEFT_ALT, true, false).await; }
+    #[tokio::test]
+    async fn command_revoke_after_modifier_down_blocks_character() { check_modifier_gate(KEY_LEFT_GUI, false, true).await; }
+    #[tokio::test]
+    async fn command_release_failure_retains_recovery() { check_modifier_gate(KEY_LEFT_GUI, true, true).await; }
+
+    #[tokio::test]
+    async fn command_revoke_during_previous_modifier_release_blocks_new_modifier() {
+        let mut peer = Peer::new(Some((KEY_LEFT_SHIFT, false)), None);
+        let mut held = Some(KEY_LEFT_SHIFT);
+        let result = run_command(&mut peer, &mut held).await;
+        println!("PREVIOUS_UP events={:?} retained={held:?} result={result:?}", peer.events);
+        peer.assert_no_new_down();
+        assert_eq!(peer.events, vec![(KEY_LEFT_SHIFT, false, true)]);
+        assert!(result.is_err());
+        assert_eq!(held, None);
+    }
+
+    #[tokio::test]
+    async fn modifier_cleanup_before_next_key_failure_keeps_recovery() {
+        let mut peer = Peer::new(None, Some(KEY_LEFT_SHIFT));
+        let mut held = Some(KEY_LEFT_SHIFT);
+        let result = run_command(&mut peer, &mut held).await;
+        assert_eq!(peer.events, vec![(KEY_LEFT_SHIFT, false, true)]);
+        assert_eq!(held, Some(KEY_LEFT_SHIFT));
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn already_started_character_allows_up_but_not_next_down() {
+        let mut peer = Peer::new(Some((KEY_V, true)), None);
+        let lease = Some(peer.ticket.clone());
+        let mut held = None;
+        let result = send_chords_with_lease(&mut held, vec![(KEY_V, Some(KEY_LEFT_SHIFT)), (KEY_A, None)],
+            Duration::ZERO, &mut peer, &lease).await;
+        println!("INFLIGHT_CHARACTER events={:?} retained={held:?} result={result:?}", peer.events);
+        peer.assert_no_new_down();
+        assert_eq!(peer.events, vec![(KEY_LEFT_SHIFT,true,true),(KEY_V,true,true),(KEY_V,false,false),(KEY_LEFT_SHIFT,false,false)]);
+        assert!(result.is_err());
+        assert_eq!(held, None);
+    }
+
+    #[tokio::test]
+    async fn valid_modifier_paths_preserve_exact_event_order() {
+        for (modifier, command) in [(KEY_LEFT_SHIFT,false),(KEY_LEFT_ALT,false),(KEY_LEFT_GUI,true)] {
+            let mut peer = Peer::new(None, None);
+            let mut held = None;
+            let result = if command { run_command(&mut peer, &mut held).await }
+                else { run_shift_or_option(modifier, &mut peer, &mut held).await };
+            assert_eq!(peer.events, vec![(modifier,true,true),(KEY_V,true,true),(KEY_V,false,true),(modifier,false,true)]);
+            assert!(result.is_ok());
+            assert_eq!(held, None);
+        }
+    }
+}

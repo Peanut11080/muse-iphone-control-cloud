@@ -2573,6 +2573,99 @@ mod tests {
         );
     }
 
+    /// 300 real adapter-driver lifecycles over local Unix socketpairs.
+    /// No phone; peers never acknowledge TCP handshakes. Decode IPv6/TCP
+    /// destination port so an old A retransmission cannot masquerade as B.
+    #[tokio::test]
+    async fn independent_shared_adapter_long_300() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::UnixStream;
+        fn fds() -> usize { std::fs::read_dir("/proc/self/fd").unwrap().count() }
+        async fn packet(p: &mut UnixStream) -> Option<(u16,u8)> {
+            let mut h=[0u8;40];
+            if p.read(&mut h[..1]).await.unwrap()==0 { return None; }
+            p.read_exact(&mut h[1..]).await.unwrap();
+            assert_eq!(h[0]>>4,6,"mock transport emitted non-IPv6 frame");
+            let n=u16::from_be_bytes([h[4],h[5]]) as usize;
+            let mut payload=vec![0u8;n];
+            p.read_exact(&mut payload).await.unwrap();
+            if h[6]!=6 || payload.len()<20 { return Some((0,0)); }
+            Some((u16::from_be_bytes([payload[2],payload[3]]),payload[13]))
+        }
+        async fn syn_for(p:&mut UnixStream, expected:u16)->usize {
+            tokio::time::timeout(Duration::from_secs(2),async {
+                let mut other_syns=0;
+                loop {
+                    let (port,flags)=packet(p).await.expect("EOF before expected SYN");
+                    if flags&2!=0 {
+                        if port==expected { return other_syns; }
+                        other_syns+=1;
+                    }
+                }
+            }).await.expect("missing expected SYN in fake peer")
+        }
+        let baseline=fds();
+        let mut peak=baseline;
+        let mut eof_count=0;
+        let mut disconnect_count=0;
+        let mut a_retransmit=0;
+        for round in 0..300u32 {
+            let (ours,mut peer)=UnixStream::pair().unwrap();
+            let ip=|n:u16| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00,0,0,0,0,0,0,n));
+            let (mut a,pa)=Tunnel::for_test_duplex();
+            let (mut b,pb)=Tunnel::for_test_duplex();
+            a.adapter=idevice::tcp::adapter::Adapter::new(Box::new(ours),ip(1),ip(2)).to_async_handle();
+            b.adapter=a.adapter.clone();
+            a.shared_lease=true; b.shared_lease=true;
+            let ticket=rp::LeaseTicket::isolated_for_test(); a.lease=Some(ticket.clone()); b.lease=Some(ticket.clone());
+            drop(pa);drop(pb);
+            peak=peak.max(fds());
+            let conn_a=a.connector();
+            let task_a=tokio::spawn(async move {conn_a.connect(62078).await});
+            assert_eq!(syn_for(&mut peer,62078).await,0);
+            task_a.abort(); let _=task_a.await;
+            a.close().await;
+            assert!(!b.is_closed(),"A close killed valid B at round {round}");
+            let conn_b=b.connector();
+            let task_b=tokio::spawn(async move {conn_b.connect(62079).await});
+            let unexpected=syn_for(&mut peer,62079).await;
+            a_retransmit+=unexpected;
+            task_b.abort(); let _=task_b.await;
+            ticket.revoke_for_test(); assert!(b.connector().connect(62080).await.is_err());
+            if round%10==0 {
+                drop(peer);
+                tokio::time::timeout(Duration::from_secs(2),async {
+                    while !b.is_closed() { tokio::task::yield_now().await; }
+                }).await.expect("adapter did not exit on peer disconnect");
+                b.close().await;
+                disconnect_count+=1;
+            } else {
+                b.close().await;
+                let late=tokio::time::timeout(Duration::from_secs(3),async {
+                    let mut late=0;
+                    while let Some((port,flags))=packet(&mut peer).await {
+                        if flags&2!=0 && (port==62078||port==62079||port==62080) { late+=1; }
+                    }
+                    late
+                }).await.expect("no EOF after dropping last holder");
+                assert_eq!(late,0,"unexpected late SYN after both cancellations");
+                drop(peer); eof_count+=1;
+            }
+            for _ in 0..100 {
+                if fds()<=baseline { break; }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let current=fds();
+            assert!(current<=baseline,"FD residue at round {round}: {current} > {baseline}");
+            println!("ADAPTER_LONG {}", serde_json::json!({"round":round,"builds":1,"a_syn":1,"b_syn":1,
+                "other_syn_before_b":unexpected,"transport_disconnected":round%10==0,
+                "fd_after":current,"fd_baseline":baseline,"fd_peak_sample":peak}));
+        }
+        assert_eq!(eof_count,270); assert_eq!(disconnect_count,30);
+        assert_eq!(a_retransmit,0,"unexpected extra SYN observed before B");
+        println!("ADAPTER_LONG_SUMMARY builds=300 a_syn=300 b_syn=300 eof={eof_count} disconnect={disconnect_count} unexpected_syn={a_retransmit} fd_baseline={baseline} fd_final={} fd_peak={peak}",fds());
+    }
+
     #[tokio::test]
     async fn unshared_close_still_dies_adapter() {
         let (t, _peer) = Tunnel::for_test_duplex();

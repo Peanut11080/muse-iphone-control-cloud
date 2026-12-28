@@ -1300,4 +1300,103 @@ mod lease_tests {
         assert!(new.2.check().is_ok(), "revoke affects only its generation");
         assert!(old.2.check().is_err(), "old ticket stays revoked");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_lease_registry_long_300() {
+        use std::sync::Arc;
+        use tokio::time::{Duration, Instant, timeout};
+        let reg = registry();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct Active(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, AOrd::SeqCst);
+                self.1.fetch_add(1, AOrd::SeqCst);
+            }
+        }
+        let make = |delay: Duration, value: u64, fail: bool| {
+            let (builds, active, dropped) = (builds.clone(), active.clone(), dropped.clone());
+            move || async move {
+                builds.fetch_add(1, AOrd::SeqCst);
+                active.fetch_add(1, AOrd::SeqCst);
+                let _guard = Active(active, dropped);
+                tokio::time::sleep(delay).await;
+                if fail { Err("synthetic build failure".into()) } else { Ok(value) }
+            }
+        };
+        async fn wait_for(reg: &SharedRegistry<u64>, n: usize) {
+            for _ in 0..1000 {
+                if reg.lock().unwrap().inflight.as_ref().is_some_and(|f| f.waiters == n) { return; }
+                tokio::task::yield_now().await;
+            }
+            panic!("never reached {n} waiters");
+        }
+        let mut rng: u64 = 975068;
+        for round in 0..300u64 {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            let mode = rng % 6;
+            let start = Instant::now();
+            let before = builds.load(AOrd::SeqCst);
+            let (delay, a_budget, fail) = match mode {
+                0 => (Duration::from_millis(400), Duration::from_secs(11), false),
+                1 => (Duration::from_secs(2), Duration::from_secs(1), false),
+                2 | 3 => (Duration::from_secs(60), Duration::from_secs(1), false),
+                4 => (Duration::from_millis(300), Duration::from_secs(11), true),
+                _ => (Duration::from_millis(400), Duration::from_secs(11), false),
+            };
+            let a = tokio::spawn(timeout(a_budget, acquire_lease(reg.clone(), key(1), make(delay, round, fail))));
+            wait_for(&reg, 1).await;
+            let mut new_acquires = 0;
+            let mut errors = 0;
+            let mut cancelled = 0;
+            let mut success = 0;
+            if mode == 5 {
+                let b = acquire_lease(reg.clone(), key(2), make(delay, round+1, false)).await;
+                assert!(b.unwrap_err().contains("lease key mismatch"));
+                errors += 1;
+                assert_eq!(a.await.unwrap().unwrap().unwrap().0, round);
+                success += 1;
+            } else {
+                let b = tokio::spawn(timeout(Duration::from_secs(11), acquire_lease(reg.clone(), key(1), make(delay, round, fail))));
+                wait_for(&reg, 2).await;
+                if mode == 3 {
+                    while active.load(AOrd::SeqCst) != 1 { tokio::task::yield_now().await; }
+                    revoke_registry(&reg);
+                }
+                for x in [a.await.unwrap(), b.await.unwrap()] {
+                    match x {
+                        Ok(Ok(v)) => { assert_eq!(v.0,round,"wrong build result round {round}"); success += 1; }
+                        Ok(Err(_)) => errors += 1,
+                        Err(_) => cancelled += 1,
+                    }
+                }
+                assert_eq!((success,errors,cancelled),match mode {
+                    0=>(2,0,0), 1=>(1,0,1), 2=>(0,0,2), 3|4=>(0,2,0), _=>unreachable!()
+                },"round {round} mode {mode}");
+            }
+            for _ in 0..1000 {
+                if active.load(AOrd::SeqCst)==0 { break; }
+                tokio::task::yield_now().await;
+            }
+            assert!(reg.lock().unwrap().inflight.is_none(),"round {round}: slot residual");
+            assert_eq!(active.load(AOrd::SeqCst),0,"round {round}: build residual");
+            assert_eq!(builds.load(AOrd::SeqCst)-before,1,"round {round}: duplicate construction");
+            if matches!(mode,2|3|4) {
+                let next = acquire_lease(reg.clone(), key(1), make(Duration::ZERO, round+1000, false)).await.unwrap();
+                assert_eq!(next.0,round+1000);
+                new_acquires += 1;
+            }
+            assert!(reg.lock().unwrap().inflight.is_none());
+            assert_eq!(active.load(AOrd::SeqCst),0);
+            assert_eq!(builds.load(AOrd::SeqCst),dropped.load(AOrd::SeqCst));
+            println!("LEASE_LONG {}", serde_json::json!({
+                "round": round, "seed":975068, "mode":mode, "success":success,
+                "errors":errors, "cancelled":cancelled, "builds":builds.load(AOrd::SeqCst)-before,
+                "recovery_builds":new_acquires,"virtual_ms":start.elapsed().as_millis(),
+                "active_after_drop":active.load(AOrd::SeqCst), "slot_empty":true
+            }));
+        }
+    }
 }
