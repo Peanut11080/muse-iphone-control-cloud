@@ -44,6 +44,8 @@ pub(crate) use conn::ConnectionState;
 mod dispatch;
 pub(crate) use dispatch::admit as dispatch_admit;
 pub(crate) mod locks;
+pub(crate) mod recovery;
+pub(crate) use recovery::{RecoveryClaim, RecoveryGuard, RecoveryOutcome, SessionRecovery};
 mod persist;
 pub(crate) use persist::backup_corrupt_file;
 #[cfg(test)]
@@ -117,6 +119,19 @@ pub(crate) fn update_display_geometry(
 ///
 /// Session-scoped screen/action caches live in [`SessionCaches`] (`Inner::cache`) and active HID/touch state
 /// lives in [`HidState`] (`SessionState::hid`), so reconnects and HID teardowns reset them as a unit.
+/// A live-observed exact interface direction, bound to the HID session
+/// generation and published display view it was confirmed under. A
+/// session rebuild (generation bump) or a rotation that invalidates /
+/// replaces the display view makes it unusable for frame reuse: frame
+/// dimensions alone cannot distinguish a 180-degree flip.
+#[derive(Clone)]
+pub(crate) struct ConfirmedRotation {
+    pub at: Instant,
+    pub rotation: Rotation,
+    pub generation: u64,
+    pub display_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct PerDevice {
     pub display: Option<DisplayGeometry>,
@@ -131,7 +146,7 @@ pub(crate) struct PerDevice {
     /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化。
     /// 模块私有：外部只读（[`Self::last_rotation`]），写入一律经 [`Daemon::observe_rotation`] /
     /// [`Daemon::record_display_sample`]，确保新方向与已发布 `display` 冲突时立刻作废旧视图令牌。
-    last_rotation: Option<(Instant, Rotation)>,
+    last_rotation: Option<ConfirmedRotation>,
     /// 开发者镜像连续挂载失败次数，到 3 次清缓存重新下载
     pub ddi_failures: u32,
     /// 原生控制就绪后，上次查开发者镜像和无障碍服务还在不在的时间，和接连几次没查成（[`crate::supervise::native::Liveness`]）
@@ -167,11 +182,16 @@ pub(crate) struct PerDevice {
 impl PerDevice {
     /// Most recently observed interface rotation and when it was read.
     pub(crate) fn last_rotation(&self) -> Option<(Instant, Rotation)> {
-        self.last_rotation
+        self.last_rotation.as_ref().map(|c| (c.at, c.rotation))
     }
 
-    fn set_last_rotation(&mut self, rotation: Rotation) {
-        self.last_rotation = Some((Instant::now(), rotation));
+    pub(crate) fn confirmed_rotation(&self) -> Option<&ConfirmedRotation> {
+        self.last_rotation.as_ref()
+    }
+
+    fn set_last_rotation(&mut self, rotation: Rotation, generation: u64) {
+        let display_id = self.display.as_ref().filter(|v| v.rotation == rotation.degrees()).map(|v| v.id.clone());
+        self.last_rotation = Some(ConfirmedRotation { at: Instant::now(), rotation, generation, display_id });
     }
 
     pub(crate) fn cached_apps(&self, include_system: bool) -> Option<&[AppInfo]> {
@@ -386,6 +406,17 @@ pub(crate) struct HidState {
     pub touch_rotation: Option<Rotation>,
     /// Device id of the active `Request::Touch` finger
     pub touch_device_id: Option<u32>,
+    /// Session generation: bumped whenever the active HID session is
+    /// torn down ([`Self::clear_active`]), so a late receipt from the
+    /// previous session can never mark the new one healthy.
+    pub generation: u64,
+    /// Last successful communication evidence, tagged with the
+    /// generation it belongs to. `hid_open` alone is not evidence:
+    /// after an idle RST the tunnel object still reports the HID
+    /// session open while the connection is dead (measured: cold
+    /// taps serially probed 1.8-5.0s before recovery even started,
+    /// because the stale flag read as a live session).
+    pub healthy: Option<(u64, Instant)>,
     /// Short-idle keepalive `ffmpeg` thumbnail decoder bound to the current HID `ScreenFeed`
     pub feed_decoder: Option<crate::tools::feed_settle::FeedDecoder>,
     pub latest_frame: Option<crate::tools::feed_settle::LatestFrameCache>,
@@ -396,11 +427,32 @@ impl HidState {
     /// ([`close_hid`]). Preserves [`Self::closed_at`] (for [`HID_REOPEN_GAP`] on the same tunnel) and
     /// [`Self::marker`] (taken by [`hid_closed`] once close confirmation is known).
     pub(crate) fn clear_active(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.healthy = None;
         self.feed_decoder = None;
         self.latest_frame = None;
         self.touch_rotation = None;
         self.touch_device_id = None;
         self.used = None;
+    }
+
+    /// Records successful communication evidence for `generation`.
+    /// A receipt from an older generation (a late ack/probe answer
+    /// from a torn-down session) is refused: it says nothing about
+    /// the session that replaced it.
+    pub(crate) fn mark_healthy(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.healthy = Some((generation, Instant::now()));
+        true
+    }
+
+    /// True only with successful communication evidence for the
+    /// current generation younger than `ttl`. An open HID flag with
+    /// no recent evidence is unconfirmed, not live.
+    pub(crate) fn confirmed_live(&self, now: Instant, ttl: std::time::Duration) -> bool {
+        self.healthy.is_some_and(|(g0, at)| g0 == self.generation && now.saturating_duration_since(at) < ttl)
     }
 
     /// Full reset when the tunnel or session is torn down ([`close_tunnel_only`], [`Daemon::drop_session`]):
@@ -574,6 +626,10 @@ pub struct Daemon {
     pub(super) select_lock: locks::SelectLock,
     /// Background probe-lease retry coordinator ([`crate::claim::Claimer`]).
     pub(crate) claimer: Arc<crate::claim::Claimer>,
+    /// Single-flight tunnel/HID session recovery: one rebuild per device per
+    /// fault, shared by HID, latest-frame and PNG consumers ([`recovery`]).
+    /// Outside `inner` so a waiter can join an in-flight rebuild's outcome.
+    pub(crate) recovery: Arc<SessionRecovery>,
     /// At most this many other devices' details are read at once
     pub(crate) probes: Arc<tokio::sync::Semaphore>,
     /// The `wda-bridge` connections open ([`crate::forward`])
@@ -1004,6 +1060,7 @@ impl Daemon {
             cert_healing: std::sync::Mutex::new(HashSet::new()),
             select_lock: locks::SelectLock::default(),
             claimer: Arc::default(),
+            recovery: Arc::default(),
             probes: Arc::new(tokio::sync::Semaphore::new(crate::devices::PROBES_AT_ONCE)),
             forwards: Arc::default(),
             task_opening: std::sync::atomic::AtomicUsize::new(0),
@@ -1167,7 +1224,7 @@ impl Daemon {
     /// rotation sampler so stale `expect_view` tokens cannot act on the rotated screen.
     /// Returns `true` if `display` was invalidated.
     pub(crate) async fn observe_rotation(&self, g: &mut Inner, rotation: Rotation, source: RotationSource) -> bool {
-        g.dev.set_last_rotation(rotation);
+        g.dev.set_last_rotation(rotation, g.session.hid.generation);
         if let Some(prev) = g.dev.display.as_ref().map(|v| v.rotation)
             && prev != rotation.degrees()
         {
@@ -1216,8 +1273,9 @@ impl Daemon {
             }
         }
         if let Some((size, r)) = size.zip(rotation) {
-            g.dev.set_last_rotation(r);
-            return self.update_display(g, Some((size, r))).await;
+            let changed = self.update_display(g, Some((size, r))).await;
+            g.dev.set_last_rotation(r, g.session.hid.generation);
+            return changed;
         }
         if let Some(r) = rotation
             && self.observe_rotation(g, r, source).await
@@ -1267,6 +1325,8 @@ impl Daemon {
 
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
+        // No in-flight session build may publish into the next session.
+        ictl_device::rp::revoke_session_leases();
         if let Some(h) = g.session.starting.take() {
             close_starting(h, false).await;
         }
@@ -1308,21 +1368,77 @@ impl Daemon {
         false
     }
 
+    /// The live tunnel, rebuilding it if absent/closed. A rebuild is the
+    /// fault epoch's single session recovery ([`recovery`]): whichever
+    /// consumer (HID, screenshot, AX, supervision) gets here first leads it,
+    /// a nested call under that leader joins the same epoch, and after a
+    /// failed rebuild the next consumer gets the recorded failure instead of
+    /// charging a second rebuild for the same fault.
     pub(crate) async fn ensure_tunnel<'a>(
         &self,
         g: &'a mut Inner,
         device: &Device,
     ) -> Result<&'a mut Tunnel, DeviceError> {
+        let t_ensure = std::time::Instant::now();
+        tracing::info!(
+            "align event=rebuild_stage_start stage=ensure_tunnel total_elapsed_ms=0 has_tunnel={}",
+            g.session.tunnel.is_some()
+        );
         if g.session.tunnel.as_ref().is_some_and(Tunnel::is_closed) {
             tracing::info!("cached CoreDevice tunnel adapter is closed; dropping and reopening");
+            self.recovery.mark_fault(&device.udid, "cached tunnel adapter closed");
             self.drop_tunnel(g).await;
         }
         if g.session.tunnel.is_none() {
+            // Holding `&mut Inner` proves a `Wait` here is nested under the
+            // leader ancestor that claimed this epoch (no other task can be
+            // rebuilding concurrently), so join its rebuild rather than wait.
+            let guard = match self.recovery.claim(&device.udid, "ensure_tunnel") {
+                RecoveryClaim::Leader(epoch) => Some(self.recovery.guard(epoch)),
+                RecoveryClaim::Wait(epoch, _rx) => {
+                    tracing::info!("session recovery epoch={epoch} joined by ensure_tunnel (nested under leader)");
+                    None
+                }
+                RecoveryClaim::AlreadyFailed { epoch, error } => {
+                    return Err(DeviceError::Idevice(ictl_l10n::trf!(
+                        "会话恢复已失败（epoch {epoch}）：{error}；同一次故障不二次重建",
+                        "Session recovery already failed (epoch {epoch}): {error}; not rebuilding again for the same fault"
+                    )));
+                }
+            };
+            tracing::info!(
+                "align event=rebuild_stage_start stage=open_tunnel total_elapsed_ms={}",
+                t_ensure.elapsed().as_millis()
+            );
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
-            let mut t = Box::pin(device.open_tunnel()).await?;
-            t.set_display_wish(self.display_wish());
-            g.session.tunnel = Some(t);
+            match Box::pin(device.open_tunnel()).await {
+                Ok(mut t) => {
+                    tracing::info!(
+                        "align event=rebuild_stage_end stage=open_tunnel elapsed_ms={} outcome=ok",
+                        t_ensure.elapsed().as_millis()
+                    );
+                    t.set_display_wish(self.display_wish());
+                    g.session.tunnel = Some(t);
+                    if let Some(guard) = guard {
+                        guard.finish(RecoveryOutcome::Succeeded);
+                    }
+                }
+                Err(e) => {
+                    tracing::info!(
+                        "align event=rebuild_stage_end stage=open_tunnel elapsed_ms={} outcome=err error={e}",
+                        t_ensure.elapsed().as_millis()
+                    );
+                    if let Some(guard) = guard {
+                        guard.finish(RecoveryOutcome::Failed(e.to_string()));
+                    }
+                    return Err(e);
+                }
+            }
         }
+        tracing::info!(
+            "align event=rebuild_stage_end stage=ensure_tunnel elapsed_ms={} outcome=ok",
+            t_ensure.elapsed().as_millis()
+        );
         Ok(g.session.tunnel.as_mut().expect("刚建好"))
     }
 
@@ -1486,3 +1602,6 @@ impl Daemon {
         }
     }
 }
+
+#[cfg(test)]
+mod stress_acceptance;

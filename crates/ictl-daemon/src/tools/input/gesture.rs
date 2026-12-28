@@ -21,6 +21,16 @@ impl Daemon {
         view: Option<&str>,
         start: bool,
     ) -> crate::error::Result<Option<Rotation>> {
+        Ok(self.prepare_coordinates_by(g, view, start, None).await?.0)
+    }
+
+    pub(in crate::tools) async fn prepare_coordinates_by(
+        &self,
+        g: &mut Inner,
+        view: Option<&str>,
+        start: bool,
+        deadline: Option<Instant>,
+    ) -> crate::error::Result<(Option<Rotation>, bool)> {
         let changed = || {
             ictl_l10n::tr!(
                 "画面已变化或尺寸尚未确认，请在新画面上重试",
@@ -36,28 +46,39 @@ impl Daemon {
         // Move and Up use the finger's orientation from Down. A known display change
         // has already invalidated the token and released that finger in update_display.
         if !start {
-            return Ok(None);
+            return Ok((None, false));
         }
         if matches!(self.route(g), Route::Native) {
-            let pre_rot = self.prepare_native_gesture(g).await?;
-            self.refresh_active_display(g).await;
-            let Some(id) = view else { return Ok(pre_rot) };
-            let (rotation, _) = match pre_rot {
-                Some(r) => self.record_native_display(g, Some(r), true).await,
-                None => self.sample_display(g, true).await,
-            };
+            let t_prep = Instant::now();
+            let (pre_rot, probed) = self.prepare_native_gesture_by(g, deadline).await?;
+            let prep_ms = t_prep.elapsed().as_millis();
+            let t_ref = Instant::now();
+            tap_stage(deadline, async {
+                self.refresh_active_display(g).await;
+                Ok(())
+            })
+            .await?;
+            tracing::info!("tap timing gesture_prep={}ms display_refresh={}ms", prep_ms, t_ref.elapsed().as_millis());
+            let Some(id) = view else { return Ok((pre_rot, probed)) };
+            let (rotation, _) = tap_stage(deadline, async {
+                Ok(match pre_rot {
+                    Some(r) => self.record_native_display(g, Some(r), true).await,
+                    None => self.sample_display(g, true).await,
+                })
+            })
+            .await?;
             if g.dev.display.as_ref().is_none_or(|v| v.id != id) {
                 return Err(changed().into());
             }
-            return Ok(rotation);
+            return Ok((rotation, probed));
         }
-        self.ensure_unlocked(g).await?;
-        let Some(id) = view else { return Ok(None) };
-        let (rotation, _) = self.sample_display(g, true).await;
+        tap_stage(deadline, self.ensure_unlocked(g)).await?;
+        let Some(id) = view else { return Ok((None, false)) };
+        let (rotation, _) = tap_stage(deadline, async { Ok(self.sample_display(g, true).await) }).await?;
         if g.dev.display.as_ref().is_none_or(|v| v.id != id) {
             return Err(changed().into());
         }
-        Ok(rotation)
+        Ok((rotation, false))
     }
 
     /// 点击 `count` 下（1 = 普通点击）。连点时 WDA 发一个手势（[`WdaClient::multi_tap`]），HID 在同一个会话里连发
@@ -69,19 +90,44 @@ impl Daemon {
         count: u32,
         view: Option<&str>,
     ) -> crate::error::Result<String> {
+        self.tap_checked(g, x, y, count, view, || true).await
+    }
+
+    pub(crate) async fn tap_checked<C: FnMut() -> bool + Send>(
+        &self, g: &mut Inner, x: f64, y: f64, count: u32, view: Option<&str>, mut may_continue: C,
+    ) -> crate::error::Result<String> {
         if !(1..=MAX_TAP_COUNT).contains(&count) {
             return Err(Error::preflight(ictl_l10n::trf!(
                 "count 要是 1 到 {MAX_TAP_COUNT} 的整数",
                 "count must be a whole number from 1 to {MAX_TAP_COUNT}"
             )));
         }
-        let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        static TAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tap_seq = TAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!("align event=tap_start tap_seq={tap_seq} x={x} y={y} count={count}");
+        let t_tap = Instant::now();
+        // One hard pre-send deadline from request entry: probe,
+        // fallback, orientation check and shared-recovery wait all
+        // draw from it; the send itself is not bounded by it.
+        let deadline = Some(t_tap + TAP_PRESEND_DEADLINE);
+        let (measured, probed) = match self.prepare_coordinates_by(g, view, true, deadline).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::info!("align event=tap_end tap_seq={tap_seq} outcome=prepare_error elapsed_ms={} error={e}", t_tap.elapsed().as_millis());
+                return Err(Error::preflight(e));
+            }
+        };
+        let prepare_ms = t_tap.elapsed().as_millis();
+        let mut allow = || tap_remaining(deadline).is_none_or(|left| !left.is_zero()) && may_continue();
+        if !allow() {
+            return Err(Error::preflight(ictl_l10n::tr!("点按已取消或预算已耗尽，未发送", "Tap cancelled or out of budget before submission")));
+        }
         let pos = format!("({},{})", fmt_g(x), fmt_g(y));
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
         let native = match self.route(g) {
             Route::Wda { client: w, then } => {
                 // 只有连不上才退到 HID；超时说明请求已发出，再用 HID 做一遍可能点两次
-                let r = if count > 1 { w.multi_tap(x, y, count).await } else { w.tap(x, y).await };
+                let r = w.tap_checked(x, y, count, deadline, &mut allow).await;
                 match r {
                     Ok(()) => return Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}")),
                     Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
@@ -95,7 +141,7 @@ impl Daemon {
                 return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         };
-        self.hid_do_rotated(g, measured, move |h| {
+        self.hid_do_rotated_checked(g, measured, deadline, probed, &mut allow, move |h| {
             Box::pin(async move {
                 for i in 0..count {
                     if i > 0 {
@@ -107,6 +153,7 @@ impl Daemon {
             })
         })
         .await?;
+        tracing::info!("align event=tap_end tap_seq={tap_seq} outcome=acked tap timing prepare={}ms hid_and_send={}ms total={}ms", prepare_ms, t_tap.elapsed().as_millis() - prepare_ms, t_tap.elapsed().as_millis());
         if native {
             return Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}"));
         }
@@ -267,8 +314,10 @@ impl Daemon {
                 return Err(Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight));
             }
             Err(e) => {
-                // A failed write may still have reached the phone.
+                // A failed write may still have reached the phone: never
+                // replay it; open the fault epoch for the one rebuild.
                 g.session.hid.touch_rotation = None;
+                self.note_session_fault(g, &format!("hid touch failed: {e}"));
                 self.drop_tunnel(g).await;
                 return Err(Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}")));
             }
@@ -284,7 +333,9 @@ impl Daemon {
         seconds: f64,
         view: Option<&str>,
     ) -> crate::error::Result<String> {
+        let t_tap = Instant::now();
         let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let prepare_ms = t_tap.elapsed().as_millis();
         let (px, py, s) = (fmt_g(x), fmt_g(y), fmt_g(seconds));
         // as for a tap: without WDA (or when it can't be reached) by HID where the phone has it, unless the point was
         // measured on the page's view through WDA
@@ -321,7 +372,9 @@ impl Daemon {
         watched: bool,
     ) -> crate::error::Result<String> {
         let Stroke { from, to, seconds, hold } = stroke;
+        let t_tap = Instant::now();
         let measured = self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
+        let prepare_ms = t_tap.elapsed().as_millis();
         let mut desc = format!("({},{}) → ({},{})", fmt_g(from.0), fmt_g(from.1), fmt_g(to.0), fmt_g(to.1));
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));

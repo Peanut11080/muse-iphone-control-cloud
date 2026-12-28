@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use idevice::provider::IdeviceProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,6 +27,28 @@ pub trait Transport: Send + Sync {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
+
+    /// Re-check a submission permission at the transport send boundary.
+    /// DeviceTransport overrides this to check after opening the socket.
+    fn send_checked<C: FnMut() -> bool + Send>(
+        &self, method: &str, path: &str, body: Option<Vec<u8>>,
+        timeout: Duration, deadline: Option<Instant>, mut allow: C,
+    ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send {
+        async move {
+            if deadline.is_some_and(|d| Instant::now() >= d) || !allow() { return Err(presend_refused()); }
+            self.send(method, path, body, timeout).await
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("request cancelled or out of budget before submission")]
+struct PresendRefused;
+
+fn presend_refused() -> std::io::Error { std::io::Error::other(PresendRefused) }
+
+pub(crate) fn was_presend_refused(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<PresendRefused>())
 }
 
 /// The route selected for a WDA process. Readiness, commands and the viewer use the same endpoint. Clones share the
@@ -149,10 +171,17 @@ impl Transport for DeviceTransport {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
+        self.send_checked(method, path, body, timeout, None, || true).await
+    }
+
+    async fn send_checked<C: FnMut() -> bool + Send>(
+        &self, method: &str, path: &str, body: Option<Vec<u8>>,
+        timeout: Duration, deadline: Option<Instant>, mut allow: C,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
         let t0 = std::time::Instant::now();
         // nanoseconds the connection took, 0 before it is made; [`REUSED`] for a kept one
         let connected = std::sync::atomic::AtomicU64::new(0);
-        let r = self.send_request(method, path, body.as_deref(), timeout, &connected).await;
+        let r = self.send_request(method, path, body.as_deref(), timeout, deadline, &connected, &mut allow).await;
         let connect = match connected.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
             REUSED => Some(Connect::Reused),
@@ -222,11 +251,14 @@ impl DeviceTransport {
         path: &str,
         body: Option<&[u8]>,
         timeout: Duration,
+        deadline: Option<Instant>,
         connected: &std::sync::atomic::AtomicU64,
+        allow: &mut (impl FnMut() -> bool + Send),
     ) -> std::io::Result<(u16, Vec<u8>)> {
         let req = build_request(method, path, body);
         if let Some(sock) = self.take_idle().await {
             connected.store(REUSED, std::sync::atomic::Ordering::Relaxed);
+            if deadline.is_some_and(|d| Instant::now() >= d) || !allow() { self.keep(sock); return Err(presend_refused()); }
             match self.exchange(sock, &req, timeout).await {
                 Err(Exchange::Unanswered(e)) if method != "GET" => return Err(e),
                 // sent again on a new connection: logged as that one
@@ -235,13 +267,17 @@ impl DeviceTransport {
             }
         }
         let t0 = std::time::Instant::now();
-        let sock = tokio::time::timeout(CONNECT_TIMEOUT, self.connect_port(self.port)).await.map_err(|_| {
+        if deadline.is_some_and(|d| Instant::now() >= d) || !allow() { return Err(presend_refused()); }
+        let connect_budget = deadline.map_or(CONNECT_TIMEOUT, |d| CONNECT_TIMEOUT.min(d.saturating_duration_since(Instant::now())));
+        let sock = tokio::time::timeout(connect_budget, self.connect_port(self.port)).await.map_err(|_| {
+            if deadline.is_some_and(|d| Instant::now() >= d) { return presend_refused(); }
             std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 ictl_l10n::tr!("连接 WDA 端口超时", "connecting to the WDA port timed out"),
             )
         })??;
         connected.store((t0.elapsed().as_nanos() as u64).clamp(1, REUSED - 1), std::sync::atomic::Ordering::Relaxed);
+        if deadline.is_some_and(|d| Instant::now() >= d) || !allow() { self.keep(sock); return Err(presend_refused()); }
         self.exchange(sock, &req, timeout).await.map_err(Exchange::into_error)
     }
 

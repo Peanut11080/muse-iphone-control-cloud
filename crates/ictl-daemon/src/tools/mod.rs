@@ -58,8 +58,385 @@ const NEEDS_WDA_EN: &str = "reading elements, tapping by text and launching apps
 pub(crate) const PASTE_RESTORE_AFTER: Duration = Duration::from_secs(45);
 /// 按 Home 后最多等这么久，确认主屏到了前台（iPhone 12 mini 上 IOHID 的 Home 约 1.3～1.5 秒）
 const HOME_SETTLE: Duration = Duration::from_secs(2);
+/// Per-attempt PNG fetch cap: normal fetches 2.5-7.7s measured; beyond 9s
+/// the connection is treated as dead rather than waiting the device 30s.
+const PNG_FETCH_TIMEOUT: Duration = Duration::from_secs(9);
+/// Hard screenshot deadline from the screenshot entry (monotonic clock):
+/// frame wait, shared-recovery wait and every PNG attempt draw from this
+/// one remaining budget, never re-timed. 13s leaves room for a ~3s tap
+/// plus image processing inside the 20s round bound; a normal PNG
+/// (2s frame wait + up to 7.7s fetch) still fits.
+const SCREENSHOT_DEADLINE: Duration = Duration::from_secs(13);
+/// A retry (shared recovery + fresh capture) only starts when the
+/// remaining budget can still hold a normal PNG fetch.
+const PNG_MIN_RETRY_REMAINING: Duration = Duration::from_secs(6);
+fn screenshot_remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+/// Per-attempt fetch cap: the 9s unresponsive cap, further bounded by
+/// whatever is left of the screenshot deadline.
+fn png_attempt_budget(deadline: Instant) -> Duration {
+    PNG_FETCH_TIMEOUT.min(screenshot_remaining(deadline))
+}
+fn png_retry_fits_budget(deadline: Instant) -> bool {
+    screenshot_remaining(deadline) >= PNG_MIN_RETRY_REMAINING
+}
+/// Hard pre-send deadline for one tap, from the tap request entry
+/// (monotonic clock): the lock/rotation probe, its ensure-unlocked
+/// fallback, the HID orientation check and waiting on / leading the
+/// shared session recovery all draw from this one remaining budget,
+/// never re-timed per stage. Measured normal stages: probe ~1.7s,
+/// HID open ~2.1s, send ~50ms; a slow-but-successful recovery tap
+/// took ~10.2s end to end. 11s therefore does not kill normal slow
+/// links, while silent probes can no longer stack 5s + 5s + a fresh
+/// 13s orientation screenshot into ~29s. The send itself is not
+/// bounded by this deadline: once sent, delivery-unknown is reported
+/// as such and never re-tapped.
+const TAP_PRESEND_DEADLINE: Duration = Duration::from_secs(11);
+fn tap_remaining(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(Instant::now()))
+}
+/// Budget exhausted before anything was sent: explicit NotSent.
+fn tap_budget_error() -> Error {
+    Error::preflight(ictl_l10n::tr!(
+        "点按发送前等待超过总预算，未发送",
+        "Tap pre-send wait exceeded its deadline; the tap was not sent"
+    ))
+}
+/// Runs one pre-send stage bounded by whatever is left of the tap
+/// deadline (unbounded when `deadline` is None, i.e. other gestures).
+/// A stage that would start with no budget left does not start.
+async fn tap_stage<T>(
+    deadline: Option<Instant>,
+    fut: impl std::future::Future<Output = crate::error::Result<T>>,
+) -> crate::error::Result<T> {
+    match tap_remaining(deadline) {
+        None => fut.await,
+        Some(left) if left.is_zero() => Err(tap_budget_error()),
+        Some(left) => match tokio::time::timeout(left, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(tap_budget_error()),
+        },
+    }
+}
+
+/// Pure-diagnostic orientation-check logging (no behaviour change):
+/// one unified exit line per check plus PNG capture start/end/cancel,
+/// so a NotSent can be attributed to the exact guard sub-condition
+/// instead of inferred from error text and timing. Records only
+/// booleans, dimensions, ages and generation/display match flags —
+/// never frame data or private content. No added waits, locks or
+/// retries; direction criteria and send behaviour are unchanged.
+static ORIENTATION_DIAG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Evidence snapshot for one orientation exit, captured before the
+/// production filter discards it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OrientationEvidenceDiag {
+    pub present: bool,
+    pub age_ms: i64,
+    pub rotation_deg: i64,
+    pub generation_match: bool,
+    pub display_id_present: bool,
+    pub display_id_match: bool,
+    pub display_deg: i64,
+    pub session_rebuilt: bool,
+}
+
+/// Primary guard sub-condition, in the order the production filter
+/// would reject. All booleans are also logged, so overlapping
+/// conditions stay distinguishable.
+pub(crate) fn orientation_exit_reason(
+    w: u32,
+    h: u32,
+    ev: &OrientationEvidenceDiag,
+) -> &'static str {
+    if w == 0 || h == 0 || w == h {
+        return "invalid_size";
+    }
+    if !ev.present {
+        return "evidence_missing";
+    }
+    if !ev.generation_match {
+        return "generation_mismatch";
+    }
+    if !ev.display_id_present {
+        return "display_id_missing";
+    }
+    if !ev.display_id_match {
+        return "display_id_mismatch";
+    }
+    if ev.age_ms > HID_ROTATION_MAX_AGE.as_millis() as i64 {
+        return "evidence_expired";
+    }
+    if ev.session_rebuilt {
+        return "session_rebuilt";
+    }
+    if ev.display_deg < 0 {
+        return "display_deg_missing";
+    }
+    if ev.display_deg != ev.rotation_deg {
+        return "display_deg_mismatch";
+    }
+    let landscape = ev.rotation_deg == 90 || ev.rotation_deg == 270;
+    if landscape != (w > h) {
+        return "class_mismatch";
+    }
+    "ok"
+}
+
+pub(crate) struct OrientationDiag {
+    id: u64,
+    started: Instant,
+    generation_before: u64,
+    logged: bool,
+    #[cfg(test)]
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl OrientationDiag {
+    fn start(generation_before: u64, already_probed: bool, remaining_ms: i64) -> Self {
+        let d = Self {
+            id: ORIENTATION_DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started: Instant::now(),
+            generation_before,
+            logged: false,
+            #[cfg(test)]
+            sink: None,
+        };
+        d.emit(&format!(
+            "align event=orientation_diag_start diag_id={} generation_before={} already_probed={} remaining_budget_ms={}",
+            d.id, generation_before, already_probed, remaining_ms
+        ));
+        d
+    }
+    #[cfg(test)]
+    fn start_collecting(generation_before: u64, sink: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        let mut d = Self::start(generation_before, false, -1);
+        d.sink = Some(sink);
+        d
+    }
+    fn emit(&self, line: &str) {
+        #[cfg(test)]
+        if let Some(sink) = &self.sink {
+            sink.lock().unwrap().push(line.to_string());
+            return;
+        }
+        tracing::info!("{line}");
+    }
+    fn exit(&mut self, source: &str, reason: &str, generation: u64, extra: &str) {
+        self.logged = true;
+        self.emit(&format!(
+            "align event=orientation_diag_exit diag_id={} source={} reason={} elapsed_ms={} generation_before={} generation={} {}",
+            self.id, source, reason, self.started.elapsed().as_millis(), self.generation_before, generation, extra
+        ));
+    }
+}
+
+impl Drop for OrientationDiag {
+    fn drop(&mut self) {
+        if !self.logged {
+            self.emit(&format!(
+                "align event=orientation_diag_exit diag_id={} source=none reason=cancelled elapsed_ms={} generation_before={} generation=-1",
+                self.id, self.started.elapsed().as_millis(), self.generation_before
+            ));
+        }
+    }
+}
+
+/// PNG capture guard: start line before the fetch await, end line
+/// with outcome ok/err, cancel line from Drop when an outer deadline
+/// abandons the future. `image_obtained` says whether PNG bytes were
+/// actually received.
+pub(crate) struct PngDiag {
+    id: u64,
+    started: Instant,
+    budget_ms: u128,
+    generation: u64,
+    finished: bool,
+    #[cfg(test)]
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl PngDiag {
+    fn start(budget: Duration, generation: u64) -> Self {
+        let d = Self {
+            id: ORIENTATION_DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started: Instant::now(),
+            budget_ms: budget.as_millis(),
+            generation,
+            finished: false,
+            #[cfg(test)]
+            sink: None,
+        };
+        d.emit(&format!(
+            "align event=png_capture_start diag_id={} budget_ms={} generation={}",
+            d.id, d.budget_ms, generation
+        ));
+        d
+    }
+    #[cfg(test)]
+    fn start_collecting(budget: Duration, generation: u64, sink: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        let mut d = Self::start(budget, generation);
+        d.sink = Some(sink);
+        d
+    }
+    fn emit(&self, line: &str) {
+        #[cfg(test)]
+        if let Some(sink) = &self.sink {
+            sink.lock().unwrap().push(line.to_string());
+            return;
+        }
+        tracing::info!("{line}");
+    }
+    fn finish(mut self, outcome: &str, image_obtained: bool, bytes: usize) {
+        self.finished = true;
+        self.emit(&format!(
+            "align event=png_capture_end diag_id={} outcome={} image_obtained={} bytes={} elapsed_ms={} budget_ms={} generation={}",
+            self.id, outcome, image_obtained, bytes, self.started.elapsed().as_millis(), self.budget_ms, self.generation
+        ));
+    }
+}
+
+impl Drop for PngDiag {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.emit(&format!(
+                "align event=png_capture_end diag_id={} outcome=cancel image_obtained=false bytes=0 elapsed_ms={} budget_ms={} generation={}",
+                self.id, self.started.elapsed().as_millis(), self.budget_ms, self.generation
+            ));
+        }
+    }
+}
+
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the read-only lock/rotation probe gets alone before the
+/// shared session recovery is started beside it. A hot lockdown probe
+/// answers in ~7-450ms; a silent one otherwise burns its full 3-5s
+/// timeout before recovery (measured 5.7-11.3s even when it succeeds)
+/// even starts, and probe + recovery serially cannot fit the 11s tap
+/// pre-send deadline on a cold session.
+const PROBE_GRACE: Duration = Duration::from_millis(500);
+
+/// How fresh successful communication evidence must be for an open
+/// HID session to count as confirmed live (fast path, serial probe).
+/// Older than this — or none at all — the session is unconfirmed
+/// however `hid_open` reads: an idle RST leaves the flag set on a
+/// dead connection, and trusting it serially burned the probe's
+/// full 1.8-5.0s before recovery started (cold taps never reached
+/// the probe/recovery race). Unconfirmed goes through the probe +
+/// PROBE_GRACE shared-recovery race instead. 20s keeps continuous
+/// tap/screenshot rounds confirmed while a 60s idle is not.
+const SESSION_EVIDENCE_TTL: Duration = Duration::from_secs(20);
+
+/// Whether the current session may take the fast path: HID open
+/// *and* fresh successful-communication evidence for this session
+/// generation. Pure, so the stale-flag case is unit-testable.
+fn session_confirmed_live(hid_open: bool, hid: &crate::core::HidState, now: Instant) -> bool {
+    hid_open && hid.confirmed_live(now, SESSION_EVIDENCE_TTL)
+}
+
+/// The evidence a verified HID rotation was determined under: the HID
+/// session generation, the published display view (id + rotation), and
+/// the confirmed-rotation record at that moment. Opening the session
+/// (`hid_by`) can rebuild it (generation bump via teardown) or refresh
+/// the active display (view cleared/replaced) after verification and
+/// before the send; a rotation verified under evidence that has since
+/// changed must not be sent. Re-checked immediately before the send
+/// closure runs, under the same pre-send deadline (no re-timing, no
+/// re-probe, no re-tap: mismatch is `Delivery::NotSent`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OrientationEvidence {
+    rotation: Rotation,
+    generation: u64,
+    display: Option<(String, u16)>,
+    confirmed: Option<(Rotation, u64, Option<String>)>,
+}
+
+impl OrientationEvidence {
+    fn capture(g: &Inner, rotation: Rotation) -> Self {
+        Self {
+            rotation,
+            generation: g.session.hid.generation,
+            display: g.dev.display.as_ref().map(|v| (v.id.clone(), v.rotation)),
+            confirmed: g
+                .dev
+                .confirmed_rotation()
+                .map(|c| (c.rotation, c.generation, c.display_id.clone())),
+        }
+    }
+
+    fn still_valid(&self, g: &Inner) -> bool {
+        *self == Self::capture(g, self.rotation)
+    }
+}
+
+/// Outcome of racing the read-only probe against the one shared
+/// recovery under the tap's single pre-send deadline.
+enum ProbeRace<P, R> {
+    /// Probe answered within the grace window: the recovery future
+    /// was never polled, so no session was rebuilt speculatively.
+    ProbeOnly(P),
+    /// Probe answered after recovery had started; both finished
+    /// inside the deadline.
+    Both(P, R),
+    /// Recovery finished first: the probe future is dropped, so a
+    /// late probe answer can neither overwrite the recovered session
+    /// nor trigger a second send.
+    Recovered(R),
+    /// The shared deadline expired. Both futures are dropped, so
+    /// nothing can send late. `recovery_started` tells the caller a
+    /// half-open session may need dropping.
+    TimedOut { recovery_started: bool },
+}
+
+/// Probe first for `grace`; if it has not answered, start `recovery`
+/// beside it. Both draw from the same `deadline` — neither is
+/// re-timed. Once recovery has started it is awaited even if the
+/// probe then answers (the send needs that session); if recovery
+/// answers first the probe is dropped unread.
+async fn race_probe_recovery<P, R>(
+    probe: impl std::future::Future<Output = P>,
+    recovery: impl std::future::Future<Output = R>,
+    grace: Duration,
+    deadline: Instant,
+) -> ProbeRace<P, R> {
+    let mut probe = Box::pin(probe);
+    let grace_left = grace.min(deadline.saturating_duration_since(Instant::now()));
+    match tokio::time::timeout(grace_left, &mut probe).await {
+        Ok(p) => return ProbeRace::ProbeOnly(p),
+        Err(_) if Instant::now() >= deadline => {
+            return ProbeRace::TimedOut { recovery_started: false };
+        }
+        Err(_) => {}
+    }
+    tracing::info!("align event=probe_silent_recovery_started grace_ms={}", grace.as_millis());
+    let mut recovery = Box::pin(recovery);
+    let mut probe_done: Option<P> = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return ProbeRace::TimedOut { recovery_started: true };
+        }
+        tokio::select! {
+            biased;
+            r = &mut recovery => {
+                return match probe_done {
+                    Some(p) => ProbeRace::Both(p, r),
+                    None => ProbeRace::Recovered(r),
+                };
+            }
+            p = &mut probe, if probe_done.is_none() => {
+                probe_done = Some(p);
+            }
+            _ = tokio::time::sleep(left) => {
+                return ProbeRace::TimedOut { recovery_started: true };
+            }
+        }
+    }
+}
 
 /// Converts a protocol [`crate::protocol::ElementSelector`] + `text` into an [`elements::Selector`]
 pub(super) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
@@ -158,29 +535,173 @@ impl Daemon {
     /// unlock TTL is warm. Falls back to full [`Self::ensure_unlocked`] (discarding the pre-unlock rotation) if
     /// locked, recently locked, or unreadable.
     pub(super) async fn prepare_native_gesture(&self, g: &mut Inner) -> crate::error::Result<Option<Rotation>> {
+        Ok(self.prepare_native_gesture_by(g, None).await?.0)
+    }
+
+    pub(super) async fn prepare_native_gesture_by(
+        &self,
+        g: &mut Inner,
+        deadline: Option<Instant>,
+    ) -> crate::error::Result<(Option<Rotation>, bool)> {
         let now = Instant::now();
+        // Cold/unconfirmed session: the probe and the shared
+        // recovery race under the one tap deadline instead of running
+        // serially (see race_probe_recovery). Confirmed-live session
+        // (fresh communication evidence, not just hid_open) or no
+        // deadline (other gestures): unchanged serial probe.
+        let hid_open = g.session.tunnel.as_ref().is_some_and(|t| !t.is_closed() && t.hid_open());
+        let needs_open = !session_confirmed_live(hid_open, &g.session.hid, now);
+        tracing::info!(
+            "align event=gesture_session_judged hid_open={} needs_open={} deadline={} evidence_age_ms={}",
+            hid_open,
+            needs_open,
+            deadline.is_some(),
+            g.session.hid.healthy.map(|(_, at)| now.saturating_duration_since(at).as_millis() as i64).unwrap_or(-1)
+        );
+        if needs_open && hid_open {
+            tracing::info!(
+                "align event=session_unconfirmed hid_open=true evidence_age_ms={}",
+                g.session.hid.healthy.map(|(_, at)| now.saturating_duration_since(at).as_millis() as i64).unwrap_or(-1)
+            );
+        }
+        let probe_generation = g.session.hid.generation;
         if unlock_cache_fresh(g.cache.unlocked_at, g.dev.last_lock, now) {
-            let rot = self.native_rotation(g).await;
+            tracing::info!("align event=gesture_probe_start mode=rotation_only");
+            let t_probe = Instant::now();
+            let rot = match (deadline, needs_open, g.conn.device().cloned()) {
+                (Some(dl), true, Some(device)) => {
+                    let probe = async move { device.interface_rotation().await.ok().flatten() };
+                    let recovery = async { self.hid_by(g, deadline).await.map(|_| ()) };
+                    match race_probe_recovery(probe, recovery, PROBE_GRACE, dl).await {
+                        // Probe answered alone: its success is fresh
+                        // evidence for this generation. In Both, the
+                        // probe started on the old session; only the
+                        // recovery's fresh open marks the new one.
+                        ProbeRace::ProbeOnly(rot) => {
+                            if rot.is_some() {
+                                g.session.hid.mark_healthy(probe_generation);
+                            }
+                            rot
+                        }
+                        ProbeRace::Both(rot, Ok(())) => rot,
+                        ProbeRace::Both(_, Err(e)) => return Err(e),
+                        // Recovery won; probe dropped unread. Rotation
+                        // unknown: the one bounded orientation check
+                        // confirms it on the recovered session.
+                        ProbeRace::Recovered(Ok(())) => None,
+                        ProbeRace::Recovered(Err(e)) => return Err(e),
+                        ProbeRace::TimedOut { recovery_started } => {
+                            if recovery_started {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), self.drop_tunnel(g)).await;
+                            }
+                            return Err(tap_budget_error());
+                        }
+                    }
+                }
+                _ => {
+                    let rot = tap_stage(deadline, async { Ok(self.native_rotation(g).await) }).await?;
+                    if rot.is_some() {
+                        g.session.hid.mark_healthy(probe_generation);
+                    }
+                    rot
+                }
+            };
+            tracing::info!("align event=gesture_probe_end mode=rotation_only elapsed_ms={} rotation_known={}", t_probe.elapsed().as_millis(), rot.is_some());
             if let Some(r) = rot {
                 self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
             }
-            return Ok(rot);
+            return Ok((rot, true));
         }
         let settling_lock = g.dev.last_lock.is_some_and(|t| now.saturating_duration_since(t) < LOCK_SETTLE);
         if !settling_lock && let Some(device) = g.conn.device().cloned() {
-            let (locked_res, rot_res) = tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation()));
+            tracing::info!("align event=gesture_probe_start mode=lock_and_rotation");
+            let t_probe = Instant::now();
+            // Bounded by the tap deadline as a whole: a silent probe
+            // exhausting the budget errors as not-sent here instead of
+            // falling through to another full-timeout stage. On a cold
+            // session the shared recovery starts beside a silent
+            // probe after PROBE_GRACE, same deadline.
+            let (locked_res, rot_res) = match (deadline, needs_open) {
+                (Some(dl), true) => {
+                    let probe = async move {
+                        tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation()))
+                    };
+                    let recovery = async { self.hid_by(g, deadline).await.map(|_| ()) };
+                    match race_probe_recovery(probe, recovery, PROBE_GRACE, dl).await {
+                        ProbeRace::ProbeOnly(p) => {
+                            if p.0.is_ok() || p.1.as_ref().is_ok_and(|r| r.is_some()) {
+                                g.session.hid.mark_healthy(probe_generation);
+                            }
+                            p
+                        }
+                        ProbeRace::Both(p, Ok(())) => p,
+                        ProbeRace::Both(_, Err(e)) => return Err(e),
+                        // Recovery won; probe dropped unread. Lock and
+                        // rotation unknown: proceed like the unreadable
+                        // probe path below (orientation check on the
+                        // recovered session, no touch sent yet).
+                        ProbeRace::Recovered(Ok(())) => {
+                            tracing::info!("align event=gesture_probe_end mode=lock_and_rotation elapsed_ms={} recovered_first=true", t_probe.elapsed().as_millis());
+                            return Ok((None, true));
+                        }
+                        ProbeRace::Recovered(Err(e)) => return Err(e),
+                        ProbeRace::TimedOut { recovery_started } => {
+                            if recovery_started {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), self.drop_tunnel(g)).await;
+                            }
+                            return Err(tap_budget_error());
+                        }
+                    }
+                }
+                _ => {
+                    let p = tap_stage(deadline, async {
+                        Ok(tokio::join!(device.passcode_locked(), Box::pin(device.interface_rotation())))
+                    })
+                    .await?;
+                    if p.0.is_ok() || p.1.as_ref().is_ok_and(|r| r.is_some()) {
+                        g.session.hid.mark_healthy(probe_generation);
+                    }
+                    p
+                }
+            };
+            tracing::info!("align event=gesture_probe_end mode=lock_and_rotation elapsed_ms={} locked={:?} rotation_known={}", t_probe.elapsed().as_millis(), locked_res.as_ref().ok(), rot_res.as_ref().ok().is_some_and(|r| r.is_some()));
             if matches!(locked_res, Ok(false)) {
                 g.cache.unlocked_at = Some(Instant::now());
                 let rot = rot_res.ok().flatten();
                 if let Some(r) = rot {
                     self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
                 }
-                return Ok(rot);
+                return Ok((rot, true));
             }
             g.cache.unlocked_at = None;
+            if locked_res.is_err() {
+                // Unreadable is not locked: the probe already spent its
+                // full silence timeout on this session, and the
+                // ensure-unlocked fallback would repeat the identical
+                // lock query on the same silent session for another
+                // full timeout (measured: prep 8.9-10.0s of an 11s tap
+                // budget, while HID/media were alive and the following
+                // screenshot returned a frame in 0.2-0.4s). Proceed to
+                // HID: opening it leads/joins the shared recovery if
+                // the session really is dead, and the orientation
+                // check still runs when rotation is unknown. Only a
+                // confirmed locked phone takes the unlock path below.
+                let rot = rot_res.ok().flatten();
+                tracing::info!("align event=gesture_probe_unreadable_skip_fallback rotation_known={}", rot.is_some());
+                if let Some(r) = rot {
+                    self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
+                }
+                return Ok((rot, true));
+            }
         }
-        self.ensure_unlocked(g).await?;
-        Ok(None)
+        tracing::info!("align event=gesture_probe_fallback_ensure_unlocked");
+        let t_unlock = Instant::now();
+        let r = tap_stage(deadline, self.ensure_unlocked(g)).await;
+        tracing::info!("align event=gesture_probe_fallback_end elapsed_ms={} ok={}", t_unlock.elapsed().as_millis(), r.is_ok());
+        r?;
+        // Unlock path discards any pre-unlock rotation and did not
+        // complete a usable probe for this request.
+        Ok((None, false))
     }
 
     pub(crate) async fn screen(&self, g: &mut Inner) -> crate::error::Result<ScreenSize> {
@@ -214,28 +735,182 @@ impl Daemon {
     /// `After::None` / `Route::Unavailable` here ensures a future caller without that guard still fails fast with
     /// [`wda_down`] rather than taking a pointless screenshot.
     pub(crate) async fn hid_touch_rotation(&self, g: &mut Inner) -> crate::error::Result<Rotation> {
+        self.hid_touch_rotation_by(g, None, false).await
+    }
+
+    /// One bounded orientation check per request. When the gesture
+    /// probe already asked SpringBoard this request and got no answer
+    /// (`already_probed`), do not ask again (measured: probe 3-5s +
+    /// re-probe + `sample_display` re-probe stacked inside the 11s tap
+    /// budget while HID/media were alive). Go straight to the single
+    /// screenshot confirmation: its dimensions confirm the current
+    /// orientation class, and the exact cached direction is reused
+    /// only when it is fresh, matches those dimensions and the
+    /// published display geometry, and the session was not rebuilt
+    /// for this check. Rotation change, rebuild or anything
+    /// unconfirmable errors without sending.
+    pub(crate) async fn hid_touch_rotation_by(
+        &self,
+        g: &mut Inner,
+        deadline: Option<Instant>,
+        already_probed: bool,
+    ) -> crate::error::Result<Rotation> {
+        let mut diag = OrientationDiag::start(
+            g.session.hid.generation,
+            already_probed,
+            tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64),
+        );
         match self.route(g) {
             Route::Wda { then: After::Native | After::Hid, .. } | Route::Native | Route::Hid => {}
             Route::Wda { then: After::None, .. } | Route::Unavailable => {
+                diag.exit("route", "route_unavailable", g.session.hid.generation, "");
                 return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
             }
         }
-        // SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）
-        if let Some(r) = self.native_rotation(g).await {
-            self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
-            return Ok(r);
+        let t_check = Instant::now();
+        tracing::info!("align event=orientation_check_start already_probed={already_probed}");
+        // SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）。
+        // 本请求已探过且无答案时不再重探，sample_display 同样会重探，一并跳过。
+        if !already_probed {
+            match tap_stage(deadline, async { Ok(self.native_rotation(g).await) }).await {
+                Ok(Some(r)) => {
+                    self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
+                    tracing::info!("align event=orientation_check_end source=springboard elapsed_ms={}", t_check.elapsed().as_millis());
+                    diag.exit("springboard", "ok", g.session.hid.generation, &format!("rotation_deg={}", r.degrees()));
+                    return Ok(r);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    diag.exit("springboard", "probe_error", g.session.hid.generation, "");
+                    return Err(e);
+                }
+            }
         }
-        self.sample_display(g, false).await;
-        let png = self.hid_screenshot(g).await.map_err(|e| {
-            ictl_l10n::trf!(
-                "核对 HID 方向失败，没有发送触摸：{e}",
-                "Checking the HID orientation failed, no touch sent: {e}"
-            )
-        })?;
-        let (w, h) = imaging::png_size(&png)
-            .ok_or(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent"))?;
-        let known = g.dev.last_rotation().map(|(at, r)| (at.elapsed(), r));
-        Ok(hid_rotation(w, h, known)?)
+        // Fresh-frame reuse: the three measured orientation-check
+        // failures (iso-20f r9/r13/r15) waited only to confirm
+        // direction, while the HEVC frame stream was alive seconds
+        // earlier. If a frame arrived within the last 2s in this
+        // session and an exact direction was confirmed under the
+        // same session generation and the same published display
+        // view (no observed rotation since), reuse that direction
+        // with the frame dimensions instead of a PNG capture.
+        // Dimensions alone never suffice (a 180-degree flip keeps
+        // width/height): no confirmed direction, a generation or
+        // display-view change, or a class mismatch all fall through
+        // to the PNG check below. This only skips the orientation
+        // picture; operations needing a new screen still capture.
+        if g.session.tunnel.as_ref().is_some_and(|t| !t.is_closed())
+            && g.conn.device().is_some_and(|d| !self.recovery.fault_open(&d.udid))
+            && let Some(cache) = g.session.hid.latest_frame.as_ref()
+            && let Some(frame) = cache.preview()
+            && frame.generation == cache.generation()
+            && frame.age_ms() <= 2000
+            && let Some((w, h)) = imaging::jpeg_size(&frame.jpeg)
+        {
+            let confirmed = g.dev.confirmed_rotation().map(|c| {
+                (c.at.elapsed(), c.rotation, c.generation,
+                 c.display_id.is_some() && c.display_id.as_deref() == g.dev.display.as_ref().map(|v| v.id.as_str()))
+            });
+            let display_deg = g.dev.display.as_ref().map(|v| v.rotation);
+            if let Some(rot) = orientation_from_fresh_frame(w, h, confirmed, g.session.hid.generation, display_deg) {
+                tracing::info!("align event=orientation_check_end source=latest_frame elapsed_ms={} frame={w}x{h} seq={} age_ms={}", t_check.elapsed().as_millis(), frame.seq, frame.age_ms());
+                diag.exit("latest_frame", "ok", g.session.hid.generation, &format!("shot={w}x{h} frame_age_ms={} rotation_deg={}", frame.age_ms(), rot.degrees()));
+                return Ok(rot);
+            }
+        }
+        // A screenshot that has to rebuild the session confirms the
+        // new session's dimensions only; a direction cached from the
+        // old session must not be reused across that rebuild.
+        let before_generation = g.session.hid.generation;
+        let session_rebuilt = g.session.tunnel.as_ref().is_none_or(Tunnel::is_closed)
+            || g.conn.device().is_some_and(|d| self.recovery.fault_open(&d.udid));
+        // The orientation screenshot draws from the tap's remaining
+        // budget, not a fresh screenshot deadline starting now.
+        let shot_deadline = match deadline {
+            Some(d) => d.min(Instant::now() + SCREENSHOT_DEADLINE),
+            None => Instant::now() + SCREENSHOT_DEADLINE,
+        };
+        if tap_remaining(deadline).is_some_and(|left| left.is_zero()) {
+            diag.exit("screenshot", "budget_exhausted_before_png", g.session.hid.generation, "png_started=false image_obtained=false");
+            return Err(tap_budget_error());
+        }
+        // Bounded as a whole, including the screenshot path's own
+        // cleanup after its capture budget expires (observed: PNG
+        // cancelled at budget, then tunnel drop waited ~10s more,
+        // pushing one tap to 14s). Cancelling that cleanup is safe:
+        // the tunnel is take()n before closing and the HID marker
+        // stays for orphan recovery.
+        let png_started = Instant::now();
+        let png = match tap_stage(deadline, async { self.hid_screenshot_by(g, shot_deadline).await }).await {
+            Ok(png) => png,
+            Err(e) => {
+                diag.exit("screenshot", "png_error", g.session.hid.generation, &format!(
+                    "png_started=true image_obtained=false png_elapsed_ms={} remaining_budget_ms={}",
+                    png_started.elapsed().as_millis(),
+                    tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64)
+                ));
+                return Err(ictl_l10n::trf!(
+                    "核对 HID 方向失败，没有发送触摸：{e}",
+                    "Checking the HID orientation failed, no touch sent: {e}"
+                ).into());
+            }
+        };
+        let png_elapsed_ms = png_started.elapsed().as_millis();
+        let Some((w, h)) = imaging::png_size(&png) else {
+            diag.exit("screenshot", "png_size_unreadable", g.session.hid.generation, &format!(
+                "png_started=true image_obtained=true png_bytes={} png_elapsed_ms={png_elapsed_ms}", png.len()
+            ));
+            return Err(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent").into());
+        };
+        let session_rebuilt = session_rebuilt || before_generation != g.session.hid.generation;
+        // Diagnostic snapshot before the production filter discards it.
+        let ev = match g.dev.confirmed_rotation() {
+            Some(c) => OrientationEvidenceDiag {
+                present: true,
+                age_ms: c.at.elapsed().as_millis() as i64,
+                rotation_deg: c.rotation.degrees() as i64,
+                generation_match: c.generation == g.session.hid.generation,
+                display_id_present: c.display_id.is_some(),
+                display_id_match: c.display_id.is_some()
+                    && c.display_id.as_deref() == g.dev.display.as_ref().map(|v| v.id.as_str()),
+                display_deg: g.dev.display.as_ref().map_or(-1, |v| v.rotation as i64),
+                session_rebuilt,
+            },
+            None => OrientationEvidenceDiag {
+                present: false,
+                age_ms: -1,
+                rotation_deg: -1,
+                generation_match: false,
+                display_id_present: false,
+                display_id_match: false,
+                display_deg: g.dev.display.as_ref().map_or(-1, |v| v.rotation as i64),
+                session_rebuilt,
+            },
+        };
+        let known = g.dev.confirmed_rotation().filter(|c| {
+            c.generation == g.session.hid.generation
+                && c.display_id.is_some()
+                && c.display_id.as_deref() == g.dev.display.as_ref().map(|v| v.id.as_str())
+        }).map(|c| (c.at.elapsed(), c.rotation));
+        let display_deg = g.dev.display.as_ref().map(|v| v.rotation);
+        let reason = orientation_exit_reason(w, h, &ev);
+        let extra = format!(
+            "png_started=true image_obtained=true png_bytes={} png_elapsed_ms={png_elapsed_ms} shot={w}x{h} evidence_present={} evidence_age_ms={} evidence_rotation_deg={} generation_match={} display_id_present={} display_id_match={} display_deg={} session_rebuilt={session_rebuilt} remaining_budget_ms={}",
+            png.len(), ev.present, ev.age_ms, ev.rotation_deg, ev.generation_match,
+            ev.display_id_present, ev.display_id_match, ev.display_deg,
+            tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64)
+        );
+        match orientation_from_shot(w, h, known, display_deg, session_rebuilt) {
+            Ok(rot) => {
+                tracing::info!("align event=orientation_check_end source=screenshot elapsed_ms={} shot={w}x{h} session_rebuilt={session_rebuilt}", t_check.elapsed().as_millis());
+                diag.exit("screenshot", "ok", g.session.hid.generation, &extra);
+                Ok(rot)
+            }
+            Err(e) => {
+                diag.exit("screenshot", reason, g.session.hid.generation, &extra);
+                Err(e.into())
+            }
+        }
     }
 
     /// A screenshot as PNG for comparing pictures: through WDA, or natively through the tunnel; otherwise WDA's
@@ -313,19 +988,195 @@ impl Daemon {
         stale_hid || resized
     }
 
-    /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
+    /// Records a live-session failure as the current fault epoch
+    /// ([`crate::core::recovery`]): the next consumer that needs the session
+    /// leads the one rebuild for this fault, and no consumer rebuilds twice.
+    /// The failed command itself is never replayed — a HID command whose
+    /// delivery is unknown stays unknown.
+    pub(crate) fn note_session_fault(&self, g: &Inner, cause: &str) {
+        if let Some(device) = g.conn.device() {
+            self.recovery.mark_fault(&device.udid, cause);
+        }
+    }
+
+    /// Claims the single session rebuild for `udid` when no live session can
+    /// be reused. `Ok(Some(guard))`: this caller leads the rebuild and must
+    /// report it via [`Self::finish_recovery`]. `Ok(None)`: this call is
+    /// nested under the leader ancestor already rebuilding for this epoch
+    /// (callers hold `&mut Inner`, so no other task can be the leader) —
+    /// join that one rebuild and capture fresh from its session. `Err`: the
+    /// epoch's rebuild already failed — error explicitly, never rebuild a
+    /// second time for the same fault. Consumers that do not hold `Inner`
+    /// instead wait on the shared outcome
+    /// ([`crate::core::SessionRecovery::wait_outcome`]).
+    fn claim_recovery(&self, udid: &str, who: &str) -> Result<Option<crate::core::RecoveryGuard>, String> {
+        use crate::core::RecoveryClaim;
+        match self.recovery.claim(udid, who) {
+            RecoveryClaim::Leader(epoch) => Ok(Some(self.recovery.guard(epoch))),
+            RecoveryClaim::Wait(epoch, _rx) => {
+                tracing::info!("session recovery epoch={epoch} joined by {who} (nested under leader)");
+                Ok(None)
+            }
+            RecoveryClaim::AlreadyFailed { epoch, error } => Err(ictl_l10n::trf!(
+                "会话恢复已失败（epoch {epoch}）：{error}；同一次故障不二次重建",
+                "Session recovery already failed (epoch {epoch}): {error}; not rebuilding again for the same fault"
+            )),
+        }
+    }
+
+    /// The rebuild leader reports its outcome for the epoch it claimed.
+    fn finish_recovery(&self, guard: Option<crate::core::RecoveryGuard>, result: &Result<impl Sized, impl std::fmt::Display>) {
+        if let Some(guard) = guard {
+            guard.finish(match result {
+                Ok(_) => crate::core::RecoveryOutcome::Succeeded,
+                Err(e) => crate::core::RecoveryOutcome::Failed(e.to_string()),
+            });
+        }
+    }
+
+    /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建。
+    /// 隧道已不在时这就是 PNG 回退的重建：同一次故障只许一处发起——
+    /// latest-frame 重启已失败时这里明确报错，不再二次重建收费；
+    /// 恢复成功则在新会话上现抓 PNG，绝不回旧帧。
+    /// Drop the tunnel without letting cleanup drag the response past
+    /// the caller's deadline. What must be done before the next
+    /// capture is synchronous and happens even when the wait is cut:
+    /// the tunnel is take()n first inside `close_tunnel_only` (never
+    /// reused, a late PNG result dies with its dropped future), and
+    /// on expiry the unconfirmed HID stop is recorded as an orphan
+    /// (marker kept, lost contact kept) for the next session /
+    /// supervision to clear. Waiting for the HID stop acknowledgement
+    /// itself (measured ~3s after a cancelled PNG) is not required
+    /// before returning or before a re-capture, which rebuilds
+    /// through the shared recovery epoch instead of colliding with
+    /// this old request.
+    async fn drop_tunnel_by(&self, g: &mut Inner, deadline: Instant) {
+        let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+        if tokio::time::timeout(screenshot_remaining(deadline), self.drop_tunnel(g)).await.is_err() {
+            tracing::info!("align event=png_cleanup_deferred_at_deadline");
+            crate::core::hid_closed(g, false, contact);
+        }
+    }
+
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
-        let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let t = self.ensure_tunnel(g, &device).await?;
+        self.hid_screenshot_by(g, Instant::now() + SCREENSHOT_DEADLINE).await
+    }
+
+    async fn hid_screenshot_by(&self, g: &mut Inner, deadline: Instant) -> crate::error::Result<Vec<u8>> {
+        // One hard deadline for the whole capture: a dead connection (RST)
+        // may never surface as an error from the virtual stream read, so
+        // each attempt is capped by min(9s, remaining) instead of the
+        // device layer's 30s, and an explicit disconnect error ends the
+        // attempt at once. On failure reuse the shared single-flight
+        // recovery and re-capture once only if the remaining budget can
+        // still hold a normal fetch. Never an old frame, never a re-tap.
+        let started = Instant::now();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+            let needs_tunnel = g.session.tunnel.as_ref().is_none_or(Tunnel::is_closed);
+            if needs_tunnel && attempt > 1 && !png_retry_fits_budget(deadline) {
+                return Err(ictl_l10n::trf!(
+                    "截图剩余预算不足以恢复会话并重抓（剩 {}ms），不重试",
+                    "Screenshot budget too low to recover the session and re-capture ({}ms left), not retrying",
+                    screenshot_remaining(deadline).as_millis()
+                ).into());
+            }
+            let guard = if needs_tunnel {
+                self.claim_recovery(&device.udid, "png_screenshot").map_err(|e| -> crate::error::Error { e.into() })?
+            } else {
+                None
+            };
+            let result = self.hid_screenshot_on_tunnel(g, &device, deadline).await;
+            if guard.is_some() {
+                self.finish_recovery(guard, &result);
+            } else if let Err(e) = &result {
+                // A deadline/budget refusal is not a session fault: the
+                // rebuilt session is healthy and must not be rebuilt again.
+                let msg = e.to_string();
+                if !msg.contains("deadline") && !msg.contains("总预算") {
+                    self.note_session_fault(g, &format!("png screenshot failed: {e}"));
+                }
+            }
+            match result {
+                Ok(png) => return Ok(png),
+                Err(e) => {
+                    let elapsed = started.elapsed();
+                    if attempt >= 2 || !png_retry_fits_budget(deadline) {
+                        tracing::info!("png screenshot giving up attempt={attempt} elapsed={}ms: {e}", elapsed.as_millis());
+                        return Err(e);
+                    }
+                    tracing::info!("png screenshot attempt={attempt} failed after {}ms ({e}); shared recovery then one fresh re-capture", elapsed.as_millis());
+                }
+            }
+        }
+    }
+
+    async fn hid_screenshot_on_tunnel(
+        &self,
+        g: &mut Inner,
+        device: &ictl_device::Device,
+        deadline: Instant,
+    ) -> crate::error::Result<Vec<u8>> {
+        // The device lane is serialized, so a recovery led here has no
+        // other waiter: bounding it by the remaining deadline cannot
+        // cancel another request's shared recovery (a waiter only ever
+        // times out its own wait, see SessionRecovery::wait_outcome).
+        let generation_before = g.session.hid.generation;
+        let t = match tokio::time::timeout(screenshot_remaining(deadline), self.ensure_tunnel(g, device)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                tracing::info!("align event=png_capture_end outcome=recovery_timeout image_obtained=false bytes=0 budget_ms={} generation={}", png_attempt_budget(deadline).as_millis(), generation_before);
+                return Err(ictl_l10n::tr!("截图总预算内会话恢复未完成，已停止等待", "Session recovery did not finish within the screenshot deadline").into());
+            }
+        };
+        let budget = png_attempt_budget(deadline);
+        if budget.is_zero() {
+            tracing::info!("align event=png_capture_end outcome=not_started image_obtained=false bytes=0 elapsed_ms=0 budget_ms=0 generation={}", generation_before);
+            return Err(ictl_l10n::tr!("截图已超过总预算，未抓图", "Screenshot deadline exceeded before capture").into());
+        }
+        let png_diag = PngDiag::start(budget, generation_before);
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
-        match Box::pin(t.screenshot_png()).await {
+        // Timeout cancels the future; the kept connection was take()n before
+        // awaiting inside screenshot_png, so no half-read stream is pooled
+        // and any late result is discarded with the dropped future.
+        match tokio::time::timeout(budget, Box::pin(t.screenshot_png())).await {
+            Err(_) => {
+                png_diag.finish("timeout", false, 0);
+                if budget < PNG_FETCH_TIMEOUT {
+                    // The caller deadline truncated this attempt below
+                    // the 9s unresponsive cap (idle-first tap: probe +
+                    // successful recovery spent 8285ms of 11s, leaving
+                    // ~2715ms, inside the normal 2.5-7.7s PNG range).
+                    // Expiry here is not evidence the session died, so
+                    // keep the tunnel/HID session and mark no fault
+                    // (the deadline error already skips fault marking
+                    // in `hid_screenshot_by`); dropping it forced a
+                    // redundant rebuild on the next request. Safe to
+                    // cancel: `screenshot_png` take()s its kept
+                    // connection before awaiting and only restores it
+                    // after a complete Ok, so no half-read stream is
+                    // pooled. A truly dead session is still dropped by
+                    // the next full-window check (9s PNG silence below,
+                    // an explicit capture error, probe/AX/HID failure).
+                    tracing::info!("align event=png_deadline_session_kept budget_ms={} cap_ms={}", budget.as_millis(), PNG_FETCH_TIMEOUT.as_millis());
+                } else {
+                    self.drop_tunnel_by(g, deadline).await;
+                }
+                Err(ictl_l10n::trf!("PNG 抓图 {}ms 无响应，已取消（截图总预算）", "PNG capture unresponsive for {}ms, cancelled (screenshot deadline)", budget.as_millis()).into())
+            }
+            Ok(r) => match r {
             Ok(p) => {
+                png_diag.finish("ok", true, p.len());
                 self.record_display_size(g).await;
                 Ok(p)
             }
             Err(e) => {
-                self.drop_tunnel(g).await;
+                png_diag.finish("err", false, 0);
+                self.drop_tunnel_by(g, deadline).await;
                 Err(e.into())
+            }
             }
         }
     }
@@ -336,26 +1187,158 @@ impl Daemon {
         self.hid_at(g, rate).await
     }
 
-    /// [`Self::hid`], its screen video capped at `max_bitrate` if it has to be opened
+    pub(crate) async fn hid_by<'a>(
+        &self,
+        g: &'a mut Inner,
+        deadline: Option<Instant>,
+    ) -> crate::error::Result<&'a mut HidSession> {
+        let rate = video_bitrate(g);
+        self.hid_at_by(g, rate, deadline).await
+    }
+
+    /// [`Self::hid`], its screen video capped at `max_bitrate` if it has to be opened.
+    /// Opening a session that isn't live is the fault epoch's one rebuild
+    /// ([`Self::claim_recovery`]): a screenshot and a HID action faulting
+    /// together rebuild once between them, and a failed rebuild is reported
+    /// to the next consumer instead of being charged a second time.
     pub(crate) async fn hid_at<'a>(
         &self,
         g: &'a mut Inner,
         max_bitrate: u32,
+    ) -> crate::error::Result<&'a mut HidSession> {
+        self.hid_at_by(g, max_bitrate, None).await
+    }
+
+    /// [`Self::hid_at`] bounded by a tap's remaining pre-send budget:
+    /// waiting on / leading the shared recovery and opening HID draw
+    /// from the same deadline. The device lane is serialized, so a
+    /// recovery led here has no other waiter to cancel; abandoning it
+    /// at the deadline records the epoch failed (guard drop) and the
+    /// tunnel is dropped so no half-open session is reused. Nothing
+    /// has been sent yet, so the error is explicit NotSent.
+    pub(crate) async fn hid_at_by<'a>(
+        &self,
+        g: &'a mut Inner,
+        max_bitrate: u32,
+        deadline: Option<Instant>,
     ) -> crate::error::Result<&'a mut HidSession> {
         // 低版本建隧道只会报 service not found：直接说清楚
         if !self.after_wda(g).has_hid() {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let _ = self
-            .ensure_tunnel(g, &device)
-            .await
+        let hid_open = g.session.tunnel.as_ref().is_some_and(|t| !t.is_closed() && t.hid_open());
+        // Tap path only: an open HID flag without fresh evidence is
+        // unconfirmed (idle RST leaves it set on a dead connection),
+        // so recovery rebuilds instead of reusing the stale session.
+        // Other gestures keep the previous behaviour.
+        let stale_open = deadline.is_some() && hid_open && !session_confirmed_live(true, &g.session.hid, Instant::now());
+        let needs_open = !hid_open || stale_open;
+        let guard = if needs_open {
+            self.claim_recovery(&device.udid, "hid_open").map_err(|e| -> crate::error::Error { e.into() })?
+        } else {
+            None
+        };
+        if stale_open && guard.is_some() {
+            // Leader of this fault epoch: isolate the stale tunnel
+            // before rebuilding on it. Cleanup is capped (the tunnel
+            // is take()n first, so abandoning the wait still leaves
+            // nothing stale to reuse; the unconfirmed stop is kept
+            // as an orphan for the next session to clear).
+            if tap_remaining(deadline).is_some_and(|left| left.is_zero()) {
+                self.finish_recovery(guard, &Err::<(), _>(&tap_budget_error()));
+                return Err(tap_budget_error());
+            }
+            let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+            let cap = tap_remaining(deadline).unwrap_or(Duration::from_secs(1)).min(Duration::from_secs(1));
+            if tokio::time::timeout(cap, self.drop_tunnel(g)).await.is_err() {
+                crate::core::hid_closed(g, false, contact);
+            }
+            tracing::info!("align event=session_unconfirmed_rebuild");
+        }
+        // The opened session reference is discarded and re-borrowed
+        // below so the timeout branch can drop a half-open tunnel.
+        let opened: crate::error::Result<()> = match tap_remaining(deadline) {
+            None => self.hid_at_open(g, &device, max_bitrate).await.map(|_| ()),
+            Some(left) if left.is_zero() => Err(tap_budget_error()),
+            Some(left) => match tokio::time::timeout(left, self.hid_at_open(g, &device, max_bitrate)).await {
+                Ok(r) => r.map(|_| ()),
+                Err(_) => {
+                    // Cancelled mid-open: drop whatever half-open
+                    // session remains. Not sent, never re-tapped.
+                    // Cleanup gets a short grace only; the tunnel is
+                    // take()n before closing, so abandoning the wait
+                    // leaves no half-open session to reuse.
+                    tracing::info!("align event=rebuild_deadline_expired epoch={:?} remaining_budget_ms=0",
+                        guard.as_ref().map(|g| g.epoch()));
+                    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+                    if tokio::time::timeout(Duration::from_secs(1), self.drop_tunnel(g)).await.is_err() {
+                        crate::core::hid_closed(g, false, contact);
+                    }
+                    Err(tap_budget_error())
+                }
+            },
+        };
+        match opened {
+            Ok(()) => {
+                self.finish_recovery(guard, &Ok::<(), String>(()));
+                Ok(g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("刚建好"))
+            }
+            Err(e) => {
+                if guard.is_some() {
+                    self.finish_recovery(guard, &Err::<(), _>(&e));
+                } else if !e.to_string().contains("未发送") && !e.to_string().contains("not sent") {
+                    // A budget refusal is not a session fault.
+                    self.recovery.mark_fault(&device.udid, &format!("hid open failed: {e}"));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn hid_at_open<'a>(
+        &self,
+        g: &'a mut Inner,
+        device: &ictl_device::Device,
+        max_bitrate: u32,
+    ) -> crate::error::Result<&'a mut HidSession> {
+        let device = device.clone();
+        let t_tun = Instant::now();
+        tracing::info!("align event=rebuild_stage_start stage=hid_ensure_tunnel total_elapsed_ms=0");
+        let ensure_res = self.ensure_tunnel(g, &device).await;
+        tracing::info!(
+            "align event=rebuild_stage_end stage=hid_ensure_tunnel elapsed_ms={} outcome={}",
+            t_tun.elapsed().as_millis(),
+            if ensure_res.is_ok() { "ok" } else { "err" }
+        );
+        let _ = ensure_res
             .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?;
+        let tunnel_ms = t_tun.elapsed().as_millis();
         // A foldable folded or unfolded since the last call: refresh which display is in use (even when HID is closed),
         // close an open session bound to the old display, and record the new display's size before reading `screen`.
+        let t_stage = Instant::now();
+        tracing::info!(
+            "align event=rebuild_stage_start stage=refresh_display total_elapsed_ms={}",
+            t_tun.elapsed().as_millis()
+        );
         self.refresh_active_display(g).await;
+        tracing::info!(
+            "align event=rebuild_stage_end stage=refresh_display elapsed_ms={} total_elapsed_ms={} outcome=ok",
+            t_stage.elapsed().as_millis(),
+            t_tun.elapsed().as_millis()
+        );
         // HID 触摸按设备竖放的坐标归一化
+        let t_stage = Instant::now();
+        tracing::info!(
+            "align event=rebuild_stage_start stage=screen total_elapsed_ms={}",
+            t_tun.elapsed().as_millis()
+        );
         let screen = self.screen(g).await?.portrait();
+        tracing::info!(
+            "align event=rebuild_stage_end stage=screen elapsed_ms={} total_elapsed_ms={} outcome=ok",
+            t_stage.elapsed().as_millis(),
+            t_tun.elapsed().as_millis()
+        );
         let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
         if !was_open {
             if let Some(left) = crate::core::hid_reopen_in(g.session.hid.closed_at.map(|t| t.elapsed())) {
@@ -370,9 +1353,29 @@ impl Daemon {
             g.session.hid.marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), udid);
         }
         let tunnel = g.session.tunnel.as_mut().expect("刚建好");
-        if let Err(e) = Box::pin(tunnel.hid(screen, max_bitrate)).await {
+        let t_hid = Instant::now();
+        tracing::info!(
+            "align event=rebuild_stage_start stage=hid_open total_elapsed_ms={} was_open={was_open}",
+            t_tun.elapsed().as_millis()
+        );
+        let hid_res = Box::pin(tunnel.hid(screen, max_bitrate)).await;
+        tracing::info!(
+            "align event=rebuild_stage_end stage=hid_open elapsed_ms={} total_elapsed_ms={} outcome={}",
+            t_hid.elapsed().as_millis(),
+            t_tun.elapsed().as_millis(),
+            if hid_res.is_ok() { "ok" } else { "err" }
+        );
+        tracing::info!("tap timing ensure_tunnel={}ms hid_open={}ms was_open={}", tunnel_ms, t_hid.elapsed().as_millis(), was_open);
+        if let Err(e) = hid_res {
             self.drop_tunnel(g).await;
             return Err(ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}").into());
+        }
+        if !was_open {
+            // A fresh HID open is successful communication on this
+            // generation. Reusing an already-open session is not
+            // evidence and must not refresh the timestamp.
+            let generation = g.session.hid.generation;
+            g.session.hid.mark_healthy(generation);
         }
         // the gesture a lost session left with a finger down (a viewer drag during an unplug): finished where it was,
         // before anything else is sent, or the phone swallows the next one
@@ -393,13 +1396,90 @@ impl Daemon {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
-        let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
+        self.hid_do_by(g, None, f).await
+    }
+
+    async fn hid_do_by<F>(&self, g: &mut Inner, deadline: Option<Instant>, f: F) -> crate::error::Result<()>
+    where
+        F: for<'h> FnOnce(
+            &'h mut HidSession,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
+        self.hid_do_checked(g, deadline, || true, None, f).await
+    }
+
+    async fn hid_do_checked<F, C>(
+        &self, g: &mut Inner, deadline: Option<Instant>, mut allow: C,
+        evidence: Option<OrientationEvidence>, f: F,
+    ) -> crate::error::Result<()>
+    where
+        C: FnMut() -> bool,
+        F: for<'h> FnOnce(
+            &'h mut HidSession,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
+        // Pre-send only: opening (incl. shared recovery) is bounded by
+        // the tap deadline; the send below is not, so a sent-but-
+        // unacknowledged command stays Delivery::Unknown, unretried.
+        // Captured before opening: if opening rebuilds the session
+        // the generation moves on and this ack cannot mark the new
+        // session (its fresh open already did); if it reuses the
+        // session, the ack is that generation's evidence.
+        let send_generation = g.session.hid.generation;
+        // The opened-session reference is dropped at once so the
+        // pre-send checks below can read `g` again; it is re-borrowed
+        // after them. No await intervenes, and the caller holds the
+        // device lock, so nothing can change between check and send.
+        self.hid_by(g, deadline)
+            .await
+            .map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
+        if tap_remaining(deadline).is_some_and(|left| left.is_zero()) {
+            return Err(tap_budget_error());
+        }
+        if !allow() {
+            return Err(Error::preflight(ictl_l10n::tr!("点按已取消，未发送", "Tap cancelled before submission")));
+        }
+        if let Some(evidence) = &evidence
+            && !evidence.still_valid(g)
+        {
+            tracing::info!(
+                "align event=orientation_evidence_stale generation={}->{} display_changed={}",
+                evidence.generation,
+                g.session.hid.generation,
+                evidence.display.as_ref().map(|(id, _)| id.as_str())
+                    != g.dev.display.as_ref().map(|v| v.id.as_str())
+            );
+            return Err(Error::preflight(ictl_l10n::tr!(
+                "方向核对后会话或画面已变化，没有发送触摸；重新确认方向后再试",
+                "The session or display changed after the orientation check, no touch sent; confirm the direction and retry"
+            )));
+        }
+        let hid = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("hid_by opened it");
+        tracing::info!("align event=hid_send_start");
+        let t_send = Instant::now();
+        let r = f(hid).await;
+        if r.is_ok() {
+            // Only this generation's ack counts as evidence; a late
+            // ack from a torn-down session must not mark its
+            // replacement healthy.
+            g.session.hid.mark_healthy(send_generation);
+        }
+        match &r {
+            Ok(()) => tracing::info!("align event=hid_ack elapsed_ms={}", t_send.elapsed().as_millis()),
+            Err(e) => tracing::info!("align event=hid_send_error elapsed_ms={} error={e}", t_send.elapsed().as_millis()),
+        }
         g.session.hid.used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
             Err(e @ DeviceError::InvalidInput(_)) => Err(Error::preflight(e)),
             Err(e) => {
+                // Delivery is unknown: never replay the command. Open the
+                // fault epoch so the next consumer (often the screenshot
+                // checking the screen) leads the one rebuild for it.
+                self.note_session_fault(g, &format!("hid command failed: {e}"));
                 self.drop_tunnel(g).await;
                 Err(Error::action(
                     Delivery::Unknown,
@@ -418,11 +1498,44 @@ impl Daemon {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
+        self.hid_do_rotated_by(g, measured, None, false, f).await
+    }
+
+    pub(super) async fn hid_do_rotated_by<F>(
+        &self,
+        g: &mut Inner,
+        measured: Option<Rotation>,
+        deadline: Option<Instant>,
+        already_probed: bool,
+        f: F,
+    ) -> crate::error::Result<()>
+    where
+        F: for<'h> FnOnce(
+            &'h mut HidSession,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
+        self.hid_do_rotated_checked(g, measured, deadline, already_probed, || true, f).await
+    }
+
+    pub(super) async fn hid_do_rotated_checked<F, C>(
+        &self, g: &mut Inner, measured: Option<Rotation>, deadline: Option<Instant>,
+        already_probed: bool, allow: C, f: F,
+    ) -> crate::error::Result<()>
+    where
+        C: FnMut() -> bool,
+        F: for<'h> FnOnce(&'h mut HidSession)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
         let rot = match measured {
             Some(r) => r,
-            None => self.hid_touch_rotation(g).await.map_err(Error::preflight)?,
+            None => self.hid_touch_rotation_by(g, deadline, already_probed).await.map_err(Error::preflight)?,
         };
-        self.hid_do(g, move |h| {
+        // Bind the verified rotation to the evidence it was determined
+        // under; `hid_do_checked` refuses (NotSent) if opening the
+        // session changed that evidence before the send.
+        let evidence = OrientationEvidence::capture(g, rot);
+        self.hid_do_checked(g, deadline, allow, Some(evidence), move |h| {
             h.rotation = rot;
             f(h)
         })
@@ -558,40 +1671,126 @@ impl Daemon {
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
     ) -> crate::error::Result<Response> {
+        let result = self.screenshot_inner(g, region, max_age).await;
+        // Request boundary: a PNG that never returned may have led
+        // the shared recovery and left its failure recorded. That
+        // failure was already reported to this screenshot's caller
+        // (or superseded by a successful capture); closing the
+        // recorded-failure epoch here stops the finished screenshot
+        // from occupying the next tap's recovery slot, where the tap
+        // would eat `AlreadyFailed` instead of rebuilding. The old
+        // connection itself was already isolated: `drop_tunnel_by`
+        // take()s the tunnel before closing, so no re-capture or tap
+        // ever runs concurrently on it. In-flight recovery is not
+        // touched (see `close_failed_epoch`).
+        if let Some(device) = g.conn.device() {
+            // Epoch-scoped: snapshot the parked failure at this
+            // boundary (claims run under `&mut Inner`, so it is this
+            // request's or a pre-existing reported one) and close
+            // only that epoch; a newer session fault recorded after
+            // this snapshot can never be cleared by this late exit.
+            if let Some(epoch) = self.recovery.failed_epoch(&device.udid) {
+                self.recovery.close_failed_epoch(&device.udid, epoch, "screenshot");
+            }
+        }
+        result
+    }
+
+    async fn screenshot_inner(
+        &self,
+        g: &mut Inner,
+        region: Option<(f64, f64, f64, f64)>,
+        max_age: Duration,
+    ) -> crate::error::Result<Response> {
+        // Hard deadline from entry; every stage below draws from it.
+        let deadline = Instant::now() + SCREENSHOT_DEADLINE;
         self.ensure_unlocked(g).await?;
         // Latest-frame cache (env-gated, default off): fresh HEVC frame beats PNG;
         // any miss/staleness falls through to the unchanged PNG path below.
+        let mut force_png = false;
         if region.is_none() && feed_settle::latest_frame_enabled() {
+            let total_started = Instant::now();
+            let mut session_ms = 0u128;
+            if g.session.hid.latest_frame.as_ref().is_some_and(|c| c.is_invalid()) {
+                g.session.hid.latest_frame = None;
+            }
             if g.session.hid.latest_frame.is_none() {
                 if let Route::Native = self.route(g) {
-                    // Restart HID/media so device re-sends initial IDR after subscribe.
-                    crate::core::close_hid(g).await;
-                    if let Ok(h) = self.hid(g).await {
-                        if let Some(feed) = h.screen_feed() {
-                            g.session.hid.latest_frame = feed_settle::LatestFrameCache::spawn(feed);
+                    let session_started = Instant::now();
+                    // Reuse a healthy open HID session's feed when there is one:
+                    // closing/reopening HID (media renegotiation + initial IDR)
+                    // was the multi-second cost on the first screenshot after
+                    // idle. Only restart when no feed is available, so the
+                    // device re-sends an initial IDR after subscribe.
+                    let existing = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed());
+                    if let Some(feed) = existing {
+                        g.session.hid.latest_frame = feed_settle::LatestFrameCache::spawn(feed);
+                    }
+                    if g.session.hid.latest_frame.is_none() {
+                        // No feed, or spawn failed (media stopped / no ffmpeg):
+                        // restart HID once so subscribe + initial IDR can work.
+                        // This restart is the fault epoch's one session rebuild
+                        // (see claim_recovery): if it fails, the PNG fallback
+                        // below surfaces the recorded failure explicitly
+                        // instead of rebuilding the tunnel a second time; if
+                        // it succeeds, only a new-generation frame or a fresh
+                        // PNG from the rebuilt session is returned, never an
+                        // old frame.
+                        tracing::info!("screenshot latest_frame spawn unavailable, restarting HID (single session recovery)");
+                        crate::core::close_hid(g).await;
+                        // Bounded by the same deadline: this restart is led
+                        // by this screenshot on the serialized lane, so
+                        // stopping the wait cancels no other request's
+                        // shared recovery; the epoch records the failure
+                        // and the PNG path errors explicitly.
+                        let restart = tokio::time::timeout(screenshot_remaining(deadline), self.hid(g)).await;
+                        match restart.unwrap_or_else(|_| Err(ictl_l10n::tr!("截图总预算内 HID 重启未完成", "HID restart did not finish within the screenshot deadline").into())) {
+                            Ok(h) => {
+                                if let Some(feed) = h.screen_feed() {
+                                    g.session.hid.latest_frame = feed_settle::LatestFrameCache::spawn(feed);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::info!("screenshot latest_frame HID restart failed: {e}; PNG fallback will report the recorded recovery failure without rebuilding again");
+                            }
                         }
                     }
+                    session_ms = session_started.elapsed().as_millis();
                 }
             }
-            // Wait briefly for the first decoded frame after (re)spawn before PNG fallback.
-            for _ in 0..5 {
-                if g.session.hid.latest_frame.as_ref().is_some_and(|c| c.fresh().is_some()) { break; }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            if let Some((seq, age_ms, jpeg)) = g.session.hid.latest_frame.as_ref().and_then(|c| c.fresh()) {
-                tracing::info!("screenshot via latest_frame seq={seq} age={age_ms}ms bytes={}", jpeg.len());
+            // Keep the session counted as used so idle-close does not tear it
+            // down between consecutive screenshots.
+            g.session.hid.used = Some(Instant::now());
+            // Operation mode (max_age == 0): only a frame from the current
+            // session whose source arrived after this request. Preview mode
+            // (max_age > 0) may explicitly use an older frame, age annotated.
+            let cache = g.session.hid.latest_frame.as_ref();
+            let frame = match cache {
+                Some(c) if max_age.is_zero() => {
+                    // Frame wait shares the screenshot deadline; timing out
+                    // here only stops waiting, it cancels no shared recovery.
+                    tokio::time::timeout(screenshot_remaining(deadline), c.wait_new_frame(total_started))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                Some(c) => c.preview().filter(|f| f.received_at.elapsed() <= max_age),
+                None => None,
+            };
+            if let Some(f) = frame {
+                tracing::info!("screenshot via latest_frame gen={} seq={} age={}ms bytes={} session={session_ms}ms total={}ms", f.generation, f.seq, f.age_ms(), f.jpeg.len(), total_started.elapsed().as_millis());
                 return Ok(Response::image(
-                    base64::engine::general_purpose::STANDARD.encode(&*jpeg),
-                    format!("latest frame seq={seq} age={age_ms}ms"),
+                    base64::engine::general_purpose::STANDARD.encode(&*f.jpeg),
+                    format!("latest frame gen={} seq={} age={}ms", f.generation, f.seq, f.age_ms()),
                     None,
                 ));
             }
-            if let Some(jpeg) = match g.session.hid.latest_frame.as_ref() { Some(c) => c.decode_last_key().await, None => None } {
-                tracing::info!("screenshot via last_key decode bytes={}", jpeg.len());
-                return Ok(Response::image(base64::engine::general_purpose::STANDARD.encode(&jpeg), "last keyframe decode".into(), None));
-            }
-            tracing::info!("screenshot latest_frame miss/stale, falling back to PNG");
+            // No new frame within the existing wait budget: re-capture PNG,
+            // bypassing the PNG cache. No timeout extension, no synthetic taps.
+            force_png = true;
+            tracing::info!("screenshot latest_frame miss, re-capturing PNG session={session_ms}ms total={}ms", total_started.elapsed().as_millis());
         }
+        if !force_png {
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             if via == "WDA" {
@@ -617,11 +1816,12 @@ impl Daemon {
                 Some(geometry),
             ));
         }
+        }
         let fetched = Instant::now();
         let wda_or_after = match self.route(g) {
-            Route::Wda { client: w, then } => match w.screenshot_png().await {
-                Ok(p) => Ok(p),
-                Err(_) => Err(then),
+            Route::Wda { client: w, then } => match tokio::time::timeout(screenshot_remaining(deadline), w.screenshot_png()).await {
+                Ok(Ok(p)) => Ok(p),
+                Ok(Err(_)) | Err(_) => Err(then),
             },
             Route::Native => Err(After::Native),
             Route::Hid => Err(After::Hid),
@@ -637,7 +1837,7 @@ impl Daemon {
             // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
             // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
             Err(after @ (After::Native | After::Hid)) => (
-                self.hid_screenshot(g)
+                self.hid_screenshot_by(g, deadline)
                     .await
                     .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
                 if after == After::Native { "CoreDevice" } else { "HID" },
@@ -716,6 +1916,58 @@ pub(crate) fn hid_rotation(w: u32, h: u32, known: Option<(Duration, Rotation)>) 
         });
     }
     Ok(if recent == Some(Rotation::UpsideDown) { Rotation::UpsideDown } else { Rotation::Portrait })
+}
+
+/// PNG size confirms only orientation class, never the exact direction.
+/// Require live-confirmed, current-view evidence even for portrait.
+pub(crate) fn orientation_from_shot(
+    w: u32,
+    h: u32,
+    known: Option<(Duration, Rotation)>,
+    display_deg: Option<u16>,
+    session_rebuilt: bool,
+) -> Result<Rotation, String> {
+    let usable = known.filter(|(age, r)| {
+        w > 0 && h > 0 && w != h
+            && *age <= HID_ROTATION_MAX_AGE && !session_rebuilt
+            && display_deg == Some(r.degrees())
+            && r.is_landscape() == (w > h)
+    });
+    usable.map(|(_, r)| r).ok_or_else(|| ictl_l10n::tr!(
+        "无法确认当前会话的确切方向，没有发送触摸；重新确认方向后再试",
+        "Cannot confirm the exact direction in the current session, no touch sent; confirm the direction and retry"
+    ).into())
+}
+
+/// Exact direction reuse from a fresh frame: only when an exact
+/// direction was confirmed (not dimensions alone), it is fresh,
+/// bound to the current session generation and the same published
+/// display view (so no observed rotation intervened), agrees with
+/// the display geometry, and the frame's orientation class matches.
+/// `None` means do not skip the picture check. A 180-degree flip
+/// keeps frame dimensions, so a confirmed direction whose display
+/// view was invalidated/replaced by the flip, or that disagrees
+/// with the current display degrees, is refused here.
+pub(crate) fn orientation_from_fresh_frame(
+    w: u32,
+    h: u32,
+    confirmed: Option<(Duration, Rotation, u64, bool)>,
+    session_generation: u64,
+    display_deg: Option<u16>,
+) -> Option<Rotation> {
+    if w == 0 || h == 0 || w == h {
+        return None;
+    }
+    let (age, r, generation, same_display_view) = confirmed?;
+    if age > HID_ROTATION_MAX_AGE
+        || generation != session_generation
+        || !same_display_view
+        || display_deg != Some(r.degrees())
+        || r.is_landscape() != (w > h)
+    {
+        return None;
+    }
+    Some(r)
 }
 
 /// 判断画面动没动用的缩略图。解码是 CPU 活，放到阻塞线程
@@ -1104,6 +2356,338 @@ mod tests {
         assert_eq!(hid_rotation(1290, 2796, None), Ok(Portrait));
         assert!(hid_rotation(0, 2796, fresh(Portrait)).is_err());
         assert!(hid_rotation(100, 100, fresh(Portrait)).is_err());
+    }
+
+    #[test]
+    fn orientation_from_shot_reuse_guards() {
+        use Rotation::*;
+        let fresh = |r| Some((Duration::ZERO, r));
+        // Screenshot confirms class, fresh exact direction reused.
+        assert_eq!(orientation_from_shot(1290, 2796, fresh(Portrait), Some(0), false), Ok(Portrait));
+        assert_eq!(orientation_from_shot(2796, 1290, fresh(TopToLeft), Some(270), false), Ok(TopToLeft));
+        // Rotated since the cache (either way): exact direction
+        // unconfirmable from dimensions, do not send.
+        assert!(orientation_from_shot(1290, 2796, fresh(TopToLeft), None, false).is_err());
+        assert!(orientation_from_shot(2796, 1290, fresh(Portrait), None, false).is_err());
+        // Session rebuilt for this check: cached landscape exact
+        // direction must not cross the rebuild.
+        assert!(orientation_from_shot(2796, 1290, fresh(TopToLeft), Some(270), true).is_err());
+        // Display geometry disagrees with the cache: no reuse.
+        assert!(orientation_from_shot(2796, 1290, fresh(TopToLeft), Some(90), false).is_err());
+        // Stale cache: neither landscape nor portrait can prove direction.
+        assert!(orientation_from_shot(2796, 1290, Some((Duration::from_secs(31), TopToLeft)), None, false).is_err());
+        assert!(orientation_from_shot(1290, 2796, Some((Duration::from_secs(31), UpsideDown)), None, false).is_err());
+    }
+
+    #[test]
+    fn orientation_exit_reason_distinguishes_each_guard() {
+        let ok_ev = OrientationEvidenceDiag {
+            present: true, age_ms: 100, rotation_deg: 0,
+            generation_match: true, display_id_present: true,
+            display_id_match: true, display_deg: 0, session_rebuilt: false,
+        };
+        assert_eq!(orientation_exit_reason(1290, 2796, &ok_ev), "ok");
+        assert_eq!(orientation_exit_reason(0, 2796, &ok_ev), "invalid_size");
+        assert_eq!(orientation_exit_reason(100, 100, &ok_ev), "invalid_size");
+        let mut ev = ok_ev; ev.present = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "evidence_missing");
+        let mut ev = ok_ev; ev.generation_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "generation_mismatch");
+        let mut ev = ok_ev; ev.display_id_present = false; ev.display_id_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_id_missing");
+        let mut ev = ok_ev; ev.display_id_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_id_mismatch");
+        let mut ev = ok_ev; ev.age_ms = 31_000;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "evidence_expired");
+        let mut ev = ok_ev; ev.session_rebuilt = true;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "session_rebuilt");
+        let mut ev = ok_ev; ev.display_deg = -1;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_deg_missing");
+        let mut ev = ok_ev; ev.display_deg = 180;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_deg_mismatch");
+        // Landscape evidence against portrait shot, degrees agreeing
+        // with the evidence: only the class can reject.
+        let mut ev = ok_ev; ev.rotation_deg = 270; ev.display_deg = 270;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "class_mismatch");
+        // Every reason is distinct.
+        let reasons = ["ok","invalid_size","evidence_missing","generation_mismatch",
+            "display_id_missing","display_id_mismatch","evidence_expired","session_rebuilt",
+            "display_deg_missing","display_deg_mismatch","class_mismatch"];
+        let mut uniq = reasons.to_vec(); uniq.sort(); uniq.dedup();
+        assert_eq!(uniq.len(), reasons.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orientation_and_png_diag_cancel_lines() {
+        use std::sync::{Arc, Mutex};
+        // PNG guard abandoned by an outer deadline: one cancel line,
+        // image not obtained; finished guard emits no cancel.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = sink.clone();
+        let run = async move {
+            let _g = PngDiag::start_collecting(Duration::from_secs(9), 3, sink2);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(2), run).await.is_err());
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("png_capture_end") && l.contains("outcome=cancel") && l.contains("image_obtained=false")), "{lines:?}");
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        PngDiag::start_collecting(Duration::from_secs(9), 3, sink.clone()).finish("ok", true, 123);
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("outcome=ok") && l.contains("image_obtained=true") && l.contains("bytes=123")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("cancel")), "{lines:?}");
+        // Orientation guard dropped without exit: cancelled reason.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        drop(OrientationDiag::start_collecting(5, sink.clone()));
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("orientation_diag_exit") && l.contains("reason=cancelled")), "{lines:?}");
+        // Explicit exit: exactly that reason, no cancelled line.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut d = OrientationDiag::start_collecting(5, sink.clone());
+        d.exit("screenshot", "evidence_expired", 5, "evidence_age_ms=31000");
+        drop(d);
+        let lines = sink.lock().unwrap().clone();
+        assert_eq!(lines.iter().filter(|l| l.contains("orientation_diag_exit")).count(), 1, "{lines:?}");
+        assert!(lines[0].contains("reason=evidence_expired"), "{lines:?}");
+    }
+
+    #[test]
+    fn orientation_from_fresh_frame_reuse_guards() {
+        use Rotation::*;
+        let ok = |r| Some((Duration::ZERO, r, 7, true));
+        // Normal reuse: fresh frame + exact direction confirmed in
+        // the same session generation and display view.
+        assert_eq!(orientation_from_fresh_frame(645, 1398, ok(Portrait), 7, Some(0)), Some(Portrait));
+        assert_eq!(orientation_from_fresh_frame(1398, 645, ok(TopToLeft), 7, Some(270)), Some(TopToLeft));
+        // Dimensions alone (no confirmed direction): never skip the
+        // picture check, portrait included.
+        assert_eq!(orientation_from_fresh_frame(645, 1398, None, 7, Some(0)), None);
+        // 180-degree flip: frame dimensions unchanged, but the flip
+        // invalidated/replaced the display view or the display now
+        // reports the opposite degrees: refused.
+        assert_eq!(orientation_from_fresh_frame(645, 1398, Some((Duration::ZERO, Portrait, 7, false)), 7, Some(0)), None);
+        assert_eq!(orientation_from_fresh_frame(645, 1398, ok(Portrait), 7, Some(180)), None);
+        assert_eq!(orientation_from_fresh_frame(1398, 645, ok(TopToLeft), 7, Some(90)), None);
+        // Session rebuilt (generation bumped): old confirmation
+        // must not cross into the new session.
+        assert_eq!(orientation_from_fresh_frame(645, 1398, ok(Portrait), 8, Some(0)), None);
+        // Stale confirmation or class change: fall through.
+        assert_eq!(orientation_from_fresh_frame(645, 1398, Some((Duration::from_secs(31), Portrait, 7, true)), 7, Some(0)), None);
+        assert_eq!(orientation_from_fresh_frame(1398, 645, ok(Portrait), 7, Some(0)), None);
+    }
+
+    #[test]
+    fn png_retry_budget() {
+        let now = Instant::now();
+        // Plenty left: retry allowed, attempt capped at the 9s fetch cap.
+        assert!(png_retry_fits_budget(now + Duration::from_secs(10)));
+        assert_eq!(png_attempt_budget(now + Duration::from_secs(10)), PNG_FETCH_TIMEOUT);
+        // Remaining shrinks with the one deadline and is never re-timed:
+        // under a normal fetch, no retry; attempt budget is what is left.
+        assert!(!png_retry_fits_budget(now + Duration::from_secs(5)));
+        assert!(png_attempt_budget(now + Duration::from_secs(5)) <= Duration::from_secs(5));
+        assert!(png_attempt_budget(now + Duration::from_secs(5)) > Duration::from_secs(4));
+        // Deadline passed: zero budget, no attempt, no retry.
+        assert_eq!(png_attempt_budget(now - Duration::from_secs(1)), Duration::ZERO);
+        assert!(!png_retry_fits_budget(now - Duration::from_secs(1)));
+        assert!(PNG_FETCH_TIMEOUT > Duration::from_millis(7700));
+        // Frame wait (2s) + slow normal fetch (7.7s) fits the deadline.
+        assert!(SCREENSHOT_DEADLINE > Duration::from_millis(9700));
+    }
+
+    #[test]
+    fn tap_presend_budget() {
+        // Normal slow stages fit: probe 1.7s + HID open 2.1s, and a
+        // slow-but-successful recovery tap measured ~10.2s end to end.
+        assert!(TAP_PRESEND_DEADLINE > Duration::from_millis(10200));
+        // Silent stages cannot stack past it: 5s probe + 5s fallback
+        // leaves under a second, never a fresh orientation budget.
+        let deadline = Instant::now() + TAP_PRESEND_DEADLINE - Duration::from_secs(10);
+        let left = tap_remaining(Some(deadline)).unwrap();
+        assert!(left < Duration::from_millis(1100) && left > Duration::from_millis(900));
+        assert_eq!(tap_remaining(Some(Instant::now() - Duration::from_secs(1))), Some(Duration::ZERO));
+        assert_eq!(tap_remaining(None), None);
+        // Budget exhaustion before sending is explicit NotSent.
+        let r = tap_budget_error().response();
+        let tap = crate::protocol::Request::Tap { x: 0., y: 0., count: 1 };
+        assert_eq!(r.delivery(&tap), Delivery::NotSent);
+    }
+
+    #[tokio::test]
+    async fn tap_stage_silent_probe_does_not_stack() {
+        // A silent stage is cut at the shared deadline, and the next
+        // stage does not start with a fresh budget.
+        let deadline = Some(Instant::now() + Duration::from_millis(60));
+        let r: crate::error::Result<()> = tap_stage(deadline, async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await;
+        assert!(r.is_err());
+        let r2: crate::error::Result<()> = tap_stage(deadline, async { Ok(()) }).await;
+        assert!(r2.is_err(), "exhausted budget must not start the next stage");
+        // A normal slow stage inside the budget is not killed early.
+        let ok: crate::error::Result<u8> = tap_stage(Some(Instant::now() + Duration::from_secs(2)), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(7)
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn probe_race_healthy_probe_first_no_rebuild() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rebuilds = Arc::new(AtomicUsize::new(0));
+        let r = rebuilds.clone();
+        let outcome = race_probe_recovery(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                "unlocked"
+            },
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                "rebuilt"
+            },
+            Duration::from_millis(200),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(outcome, ProbeRace::ProbeOnly("unlocked")));
+        assert_eq!(rebuilds.load(Ordering::SeqCst), 0, "recovery future must never be polled");
+    }
+
+    #[tokio::test]
+    async fn probe_race_silent_probe_recovery_first_sends_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct DropMark(Arc<AtomicUsize>);
+        impl Drop for DropMark {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let probe_dropped = Arc::new(AtomicUsize::new(0));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let d = probe_dropped.clone();
+        let outcome = race_probe_recovery(
+            async move {
+                let _mark = DropMark(d);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late-probe"
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                "recovered"
+            },
+            Duration::from_millis(20),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        // Caller sends exactly once, on the recovered session only.
+        if matches!(outcome, ProbeRace::Recovered("recovered")) {
+            sends.fetch_add(1, Ordering::SeqCst);
+        } else {
+            panic!("recovery should win over a silent probe");
+        }
+        assert_eq!(probe_dropped.load(Ordering::SeqCst), 1, "losing probe dropped, cannot overwrite");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "no late second send");
+    }
+
+    #[tokio::test]
+    async fn probe_race_both_timeout_never_sends_late() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sends = Arc::new(AtomicUsize::new(0));
+        let outcome = race_probe_recovery(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "probe"
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "recovered"
+            },
+            Duration::from_millis(20),
+            Instant::now() + Duration::from_millis(90),
+        )
+        .await;
+        assert!(matches!(outcome, ProbeRace::TimedOut { recovery_started: true }));
+        // Caller reports NotSent and sends nothing; dropped futures
+        // cannot complete later and send.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_hid_open_flag_is_unconfirmed_and_races_recovery() {
+        // Measured cold-tap failure: idle RST left hid_open=true on a
+        // dead connection with no recent evidence, so the tap took
+        // the serial-probe fast path and never reached the race.
+        let mut hid = crate::core::HidState::default();
+        let now = Instant::now();
+        assert!(!session_confirmed_live(true, &hid, now), "open flag alone is not evidence");
+        // Evidence from before a 60s idle is stale too.
+        let generation = hid.generation;
+        hid.healthy = Some((generation, now - Duration::from_secs(60)));
+        assert!(!session_confirmed_live(true, &hid, now), "60s-old evidence is unconfirmed");
+        // Unconfirmed + silent probe: recovery starts after the
+        // grace beside the probe and wins; exactly one send.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sends = Arc::new(AtomicUsize::new(0));
+        let outcome = race_probe_recovery(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late-probe"
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                "rebuilt"
+            },
+            Duration::from_millis(20),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        if matches!(outcome, ProbeRace::Recovered("rebuilt")) {
+            sends.fetch_add(1, Ordering::SeqCst);
+        } else {
+            panic!("unconfirmed session must reach parallel recovery");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "no late or double send");
+    }
+
+    #[test]
+    fn fresh_evidence_is_confirmed_and_old_receipt_cannot_mark_new_session() {
+        let mut hid = crate::core::HidState::default();
+        let generation = hid.generation;
+        assert!(hid.mark_healthy(generation));
+        assert!(session_confirmed_live(true, &hid, Instant::now()), "fresh evidence: fast path, no rebuild");
+        assert!(!session_confirmed_live(false, &hid, Instant::now()), "closed HID is never confirmed");
+        // Session torn down and replaced: generation moves on, the
+        // old session's late ack is refused and the new session
+        // stays unconfirmed until its own evidence arrives.
+        hid.clear_active();
+        assert_ne!(hid.generation, generation);
+        assert!(!hid.mark_healthy(generation), "old receipt must not mark the new session");
+        assert!(!session_confirmed_live(true, &hid, Instant::now()));
+        let new_gen = hid.generation;
+        assert!(hid.mark_healthy(new_gen));
+        assert!(session_confirmed_live(true, &hid, Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn screenshot_deadline_wait_does_not_cancel_shared_work() {
+        // Timing out while *waiting* on shared work must not cancel it:
+        // the leader keeps running for other waiters.
+        let (tx, rx) = tokio::sync::oneshot::channel::<u8>();
+        let leader = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(7);
+        });
+        let waited = tokio::time::timeout(Duration::from_millis(20), rx).await;
+        assert!(waited.is_err());
+        leader.await.unwrap();
     }
 
     #[test]
@@ -1822,3 +3406,6 @@ mod tests {
         assert!(!d.record_display_size(&mut g).await, "unchanged display size is a no-op");
     }
 }
+
+#[cfg(test)]
+mod acceptance_tests;

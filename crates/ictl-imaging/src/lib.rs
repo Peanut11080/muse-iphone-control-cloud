@@ -604,6 +604,11 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png).into_dimensions().ok()
 }
 
+/// JPEG dimensions from the header only (latest-frame orientation check).
+pub fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::with_format(Cursor::new(jpeg), image::ImageFormat::Jpeg).into_dimensions().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

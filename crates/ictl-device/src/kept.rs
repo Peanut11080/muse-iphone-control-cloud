@@ -59,6 +59,11 @@ pub(crate) struct KeptLockdown {
 pub(crate) struct Kept {
     lockdown: Option<Held<KeptLockdown>>,
     springboard: Option<Held<SpringBoardServicesClient>>,
+    /// Bumped by clear/clear_lockdown: an in-flight query that started
+    /// before the clear must neither publish its late answer nor put its
+    /// connection back (resurrecting a disconnected session).
+    lockdown_gen: u64,
+    springboard_gen: u64,
 }
 
 pub(crate) struct Held<C> {
@@ -99,17 +104,49 @@ impl Kept {
     pub(crate) fn clear(&mut self) {
         self.lockdown = None;
         self.springboard = None;
+        self.lockdown_gen = self.lockdown_gen.wrapping_add(1);
+        self.springboard_gen = self.springboard_gen.wrapping_add(1);
     }
 
     /// Drops only the kept lockdown session (e.g. before iOS 17–26 legacy `ImageMounter` connects).
     pub(crate) fn clear_lockdown(&mut self) {
         self.lockdown = None;
+        self.lockdown_gen = self.lockdown_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn lockdown_gen(&self) -> u64 {
+        self.lockdown_gen
+    }
+
+    pub(crate) fn springboard_gen(&self) -> u64 {
+        self.springboard_gen
+    }
+
+    pub(crate) fn put_lockdown_if(&mut self, generation: u64, held: Held<KeptLockdown>) -> bool {
+        if self.lockdown_gen != generation {
+            return false;
+        }
+        self.lockdown = Some(held);
+        true
+    }
+
+    pub(crate) fn put_springboard_if(
+        &mut self,
+        generation: u64,
+        held: Held<SpringBoardServicesClient>,
+    ) -> bool {
+        if self.springboard_gen != generation {
+            return false;
+        }
+        self.springboard = Some(held);
+        true
     }
 
     pub(crate) fn take_lockdown(&mut self, now: Instant) -> Option<KeptLockdown> {
         self.lockdown.take().filter(|h| h.fresh_at(now)).map(|h| h.client)
     }
 
+    #[cfg(test)]
     pub(crate) fn put_lockdown(&mut self, kept: KeptLockdown, now: Instant) {
         self.lockdown = Some(Held { client: kept, used: now });
     }
@@ -156,7 +193,7 @@ fn classify_kept_service_error(err: &IdeviceError) -> KeptServiceErrorAction {
 /// `fresh` on cold/expired/failed/timed-out attempts and keeping the resulting connection on success.
 async fn query_kept<C, T, FF>(
     mut take: impl FnMut() -> Option<Held<C>>,
-    mut put: impl FnMut(Held<C>),
+    mut put: impl FnMut(Held<C>) -> bool,
     now: impl Fn() -> Instant,
     try_kept: impl AsyncFnOnce(&mut C) -> Option<T>,
     fresh: impl FnOnce() -> FF,
@@ -169,11 +206,19 @@ where
         && let Ok(Some(val)) = tokio::time::timeout(KEPT_TRY, try_kept(&mut h.client)).await
     {
         h.used = now();
-        put(h);
+        if !put(h) {
+            return Err(DeviceError::Idevice(
+                "kept connection cleared while query was in flight".into(),
+            ));
+        }
         return Ok(val);
     }
     let (client, val) = fresh().await?;
-    put(Held { client, used: now() });
+    if !put(Held { client, used: now() }) {
+        return Err(DeviceError::Idevice(
+            "kept connection cleared while query was in flight".into(),
+        ));
+    }
     Ok(val)
 }
 
@@ -182,7 +227,7 @@ where
 /// [`classify_kept_service_error`] for non-retryable security and device-state rejections.
 async fn start_service_kept<C, S, OpenFut>(
     mut take: impl FnMut() -> Option<Held<C>>,
-    mut put: impl FnMut(Held<C>),
+    mut put: impl FnMut(Held<C>) -> bool,
     now: impl Fn() -> Instant,
     mut try_start: impl AsyncFnMut(&mut C) -> std::result::Result<S, IdeviceError>,
     open_fresh: impl FnOnce() -> OpenFut,
@@ -195,13 +240,17 @@ where
         match tokio::time::timeout(KEPT_SERVICE_TRY, try_start(&mut h.client)).await {
             Ok(Ok(stream)) => {
                 h.used = now();
-                put(h);
+                if !put(h) {
+                    return Err(DeviceError::Idevice(
+                        "kept connection cleared while service was starting".into(),
+                    ));
+                }
                 return Ok(stream);
             }
             Ok(Err(e)) => match classify_kept_service_error(&e) {
                 KeptServiceErrorAction::KeepAndFail => {
                     h.used = now();
-                    put(h);
+                    let _ = put(h);
                     return Err(e.into());
                 }
                 KeptServiceErrorAction::DropAndFail => {
@@ -226,12 +275,16 @@ where
     let mut client = open_fresh().await?;
     match try_start(&mut client).await {
         Ok(stream) => {
-            put(Held { client, used: now() });
+            if !put(Held { client, used: now() }) {
+                return Err(DeviceError::Idevice(
+                    "kept connection cleared while service was starting".into(),
+                ));
+            }
             Ok(stream)
         }
         Err(e) => {
             if classify_kept_service_error(&e) == KeptServiceErrorAction::KeepAndFail {
-                put(Held { client, used: now() });
+                let _ = put(Held { client, used: now() });
             }
             Err(e.into())
         }
@@ -272,15 +325,21 @@ async fn start_service_stream_inner(
     preserve_tls_io: bool,
 ) -> Result<Idevice> {
     let pairing = provider.get_pairing_file().await?;
+    let generation = kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen();
     let (port, ssl, legacy) = start_service_kept(
         || kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown.take(),
-        |h| kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown = Some(h),
+        |h| kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown_if(generation, h),
         Instant::now,
         async |k| k.client.start_service(service_name).await.map(|(port, ssl)| (port, ssl, k.legacy)),
         || open_paired_lockdown_on(provider, &pairing),
     )
     .await?;
 
+    if kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen() != generation {
+        return Err(DeviceError::Idevice(
+            "kept connection cleared while service was starting".into(),
+        ));
+    }
     let mut idevice = match provider.connect(port).await {
         Ok(stream) => stream,
         Err(e) => {
@@ -290,11 +349,21 @@ async fn start_service_stream_inner(
             return Err(e.into());
         }
     };
+    if kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen() != generation {
+        return Err(DeviceError::Idevice(
+            "kept connection cleared while service was starting".into(),
+        ));
+    }
     if ssl && let Err(e) = idevice.start_session(&pairing, legacy).await {
         if matches!(classify_kept_service_error(&e), KeptServiceErrorAction::DropAndFail) {
             kept.lock().unwrap_or_else(|p| p.into_inner()).clear_lockdown();
         }
         return Err(map_service_tls_error(e, preserve_tls_io));
+    }
+    if kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen() != generation {
+        return Err(DeviceError::Idevice(
+            "kept connection cleared while service was starting".into(),
+        ));
     }
     Ok(idevice)
 }
@@ -336,9 +405,11 @@ impl Device {
     where
         FF: std::future::Future<Output = Result<(KeptLockdown, T)>>,
     {
+        let generation = self.kept().lockdown_gen();
+        let kept = self.provider.kept.clone();
         query_kept(
             || self.kept().lockdown.take(),
-            |h| self.kept().lockdown = Some(h),
+            move |h| kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown_if(generation, h),
             Instant::now,
             async |k| try_kept(&mut k.client).await,
             fresh,
@@ -371,7 +442,7 @@ impl Device {
     /// locked. The session is kept for the next time
     pub async fn passcode_locked(&self) -> Result<bool> {
         if crate::rp::enabled() && self.link() == crate::Link::Wifi {
-            return limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(30), crate::rp::passcode_locked()).await;
+            return limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), crate::rp::passcode_locked_as("probe_lock")).await;
         }
         self.query_kept_lockdown(
             async |client| client.get_value(Some("PasswordProtected"), None).await.ok()?.as_boolean(),
@@ -394,13 +465,26 @@ impl Device {
     /// lockdown session.
     pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
         if crate::rp::enabled() && self.link() == crate::Link::Wifi {
-            let mut springboard = crate::rp::service::<SpringBoardServicesClient>().await?;
-            let o = springboard.get_interface_orientation().await?;
+            let o = limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(3), async {
+                let (mut springboard, ticket) =
+                    crate::rp::service_ticketed_as::<SpringBoardServicesClient>("probe_rotation").await?;
+                let query_stage = crate::diag::DistinguishStage::start(
+                    "probe_rotation", "query", "cached", crate::rp::cache_gen() as i64, 0);
+                let query_result = springboard.get_interface_orientation().await;
+                query_stage.finish(query_result.is_ok());
+                let o = query_result?;
+                // Late rotation from a revoked epoch is not a direction
+                // basis for new input.
+                ticket.check()?;
+                Ok(o)
+            }).await?;
             return Ok(rotation_from_interface(o));
         }
+        let generation = self.kept().springboard_gen();
+        let kept = self.provider.kept.clone();
         let o: InterfaceOrientation = query_kept(
             || self.kept().springboard.take(),
-            |h| self.kept().springboard = Some(h),
+            move |h| kept.lock().unwrap_or_else(|p| p.into_inner()).put_springboard_if(generation, h),
             Instant::now,
             async |client| client.get_interface_orientation().await.ok(),
             || {
@@ -448,6 +532,30 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn kept_probe_late_answer_after_clear_is_not_published_or_resurrected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ep = crate::Endpoint { udid: "TEST-KEPT".into(), device_id: 7, link: crate::Link::Usb, network_address: None };
+        let device = Device::from_endpoint(&ep);
+        let mut peer = device.seed_kept_lockdown_for_test();
+        let dev2 = device.clone();
+        let task = tokio::spawn(async move { dev2.passcode_locked().await });
+        // request issued on kept connection
+        let len = peer.read_u32().await.unwrap() as usize;
+        let mut req = vec![0u8; len];
+        peer.read_exact(&mut req).await.unwrap();
+        assert!(String::from_utf8_lossy(&req).contains("PasswordProtected"));
+        device.clear_kept();
+        let reply = br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Value</key><false/></dict></plist>"#;
+        peer.write_u32(reply.len() as u32).await.unwrap();
+        peer.write_all(reply).await.unwrap();
+        peer.flush().await.unwrap();
+        let r = task.await.unwrap();
+        assert!(r.is_err(), "late kept answer after clear must not publish: {r:?}");
+        assert!(device.kept().lockdown.is_none(), "cleared kept connection must not resurrect");
+    }
+
     #[test]
     fn kept_query_connection_stays_fresh_for_keep_for() {
         let t0 = Instant::now();
@@ -470,7 +578,7 @@ mod tests {
         let mut fresh_calls = 0usize;
         let v1 = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| -> Option<usize> { panic!("cold slot must not call try_kept") },
             || {
@@ -488,7 +596,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + Duration::from_secs(60);
         let v2 = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Some(c.id * 1000),
             || async { panic!("warm hit must not open fresh connection") },
@@ -502,7 +610,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + Duration::from_secs(60) + KEEP_FOR - Duration::from_secs(1);
         let v3 = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Some(c.id * 2000),
             || async { panic!("refreshed warm client must still be fresh") },
@@ -524,7 +632,7 @@ mod tests {
         let mut dropped_before_fresh = Vec::new();
         let val = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| -> Option<usize> { panic!("expired client must never be queried") },
             || {
@@ -552,7 +660,7 @@ mod tests {
         let mut dropped_before_fresh = Vec::new();
         let v1 = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| -> Option<usize> { None },
             || {
@@ -572,7 +680,7 @@ mod tests {
         let mut dropped_before_fresh_2 = Vec::new();
         let v2 = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| -> Option<usize> { std::future::pending().await },
             || {
@@ -595,7 +703,7 @@ mod tests {
         // 3) Both kept probe and fresh fail: propagates fresh error and leaves slot empty.
         let err = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| -> Option<usize> { None },
             || async { Err::<(TrackedClient, usize), _>(DeviceError::Idevice("fresh failed".into())) },
@@ -620,7 +728,7 @@ mod tests {
         let task_a = tokio::spawn(async move {
             query_kept(
                 || slot_a.lock().unwrap().take(),
-                |h| *slot_a.lock().unwrap() = Some(h),
+                |h| { *slot_a.lock().unwrap() = Some(h); true },
                 || t0,
                 async move |c| {
                     entered_a2.notify_one();
@@ -640,7 +748,7 @@ mod tests {
         let drops_b = drops.clone();
         let v_b = query_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             || t0,
             async |_| -> Option<usize> { panic!("slot is empty while A holds #1") },
             || async move { Ok((TrackedClient { id: 2, drops: drops_b }, 2)) },
@@ -719,7 +827,7 @@ mod tests {
         let mut fresh_calls = 0usize;
         let s1 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Ok(c.id * 10),
             || {
@@ -737,7 +845,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + Duration::from_secs(60);
         let s2 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Ok(c.id * 20),
             || async { panic!("warm hit must not open a fresh lockdown session") },
@@ -751,7 +859,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + Duration::from_secs(60) + KEEP_FOR - Duration::from_secs(1);
         let s3 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Ok(c.id * 30),
             || async { panic!("refreshed lockdown session must still be warm") },
@@ -766,7 +874,7 @@ mod tests {
         let mut dropped_before_fresh = Vec::new();
         let s4 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| {
                 assert_eq!(c.id, 2, "expired client #1 must never be probed");
@@ -796,7 +904,7 @@ mod tests {
         // 1) Cold miss returns PasswordProtected (KeepAndFail): keeps the freshly opened client #1 warm.
         let err = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_c| Err::<usize, _>(IdeviceError::PasswordProtected),
             || {
@@ -814,7 +922,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + Duration::from_secs(60);
         let err = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_c| Err::<usize, _>(IdeviceError::UnknownErrorType("InvalidService".into())),
             || async { panic!("KeepAndFail must not open a fresh lockdown session") },
@@ -829,7 +937,7 @@ mod tests {
         *clock.lock().unwrap() = t0 + KEEP_FOR + Duration::from_secs(10);
         let ok = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| Ok(c.id),
             || async { panic!("refreshed KeepAndFail session must stay warm") },
@@ -870,7 +978,7 @@ mod tests {
             let mut err_opt = Some(err);
             let res = start_service_kept(
                 || slot.lock().unwrap().take(),
-                |h| *slot.lock().unwrap() = Some(h),
+                |h| { *slot.lock().unwrap() = Some(h); true },
                 now,
                 async |_| Err::<usize, _>(err_opt.take().unwrap()),
                 || async { panic!("DropAndFail must not open a fresh lockdown session") },
@@ -894,7 +1002,7 @@ mod tests {
         //    service TLS handshake) must succeed without timing out or opening a fresh lockdown session.
         let v0 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| {
                 tokio::time::sleep(Duration::from_millis(600)).await;
@@ -911,7 +1019,7 @@ mod tests {
         let mut dropped_before_fresh = Vec::new();
         let v1 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| {
                 if c.id == 1 {
@@ -936,7 +1044,7 @@ mod tests {
         let mut dropped_before_fresh_2 = Vec::new();
         let v2 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| if c.id == 2 { Err(IdeviceError::SessionInactive) } else { Ok(c.id * 100) },
             || {
@@ -956,7 +1064,7 @@ mod tests {
         let mut dropped_before_fresh_3 = Vec::new();
         let v3 = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |c| {
                 if c.id == 3 { std::future::pending().await } else { Ok(c.id * 100) }
@@ -981,7 +1089,7 @@ mod tests {
         // 5) Both warm and fresh fail: propagates fresh error and leaves slot empty.
         let err = start_service_kept(
             || slot.lock().unwrap().take(),
-            |h| *slot.lock().unwrap() = Some(h),
+            |h| { *slot.lock().unwrap() = Some(h); true },
             now,
             async |_| Err::<usize, _>(IdeviceError::Socket(std::io::Error::other("still down"))),
             || async { Err::<TrackedClient, _>(DeviceError::Idevice("fresh connect failed".into())) },
@@ -1005,7 +1113,7 @@ mod tests {
             let entered_c = entered.clone();
             let fut = start_service_kept(
                 || slot_c.lock().unwrap().take(),
-                |h| *slot_c.lock().unwrap() = Some(h),
+                |h| { *slot_c.lock().unwrap() = Some(h); true },
                 || t0,
                 async move |_c| {
                     entered_c.notify_one();
@@ -1035,7 +1143,7 @@ mod tests {
             tokio::spawn(async move {
                 start_service_kept(
                     || slot_a.lock().unwrap().take(),
-                    |h| *slot_a.lock().unwrap() = Some(h),
+                    |h| { *slot_a.lock().unwrap() = Some(h); true },
                     || t0,
                     async move |c| {
                         entered_a.notify_one();
@@ -1053,7 +1161,7 @@ mod tests {
         let drops_b = drops2.clone();
         let v_b = start_service_kept(
             || slot2.lock().unwrap().take(),
-            |h| *slot2.lock().unwrap() = Some(h),
+            |h| { *slot2.lock().unwrap() = Some(h); true },
             || t0,
             async |c| Ok(c.id),
             || async move { Ok(TrackedClient { id: 20, drops: drops_b }) },

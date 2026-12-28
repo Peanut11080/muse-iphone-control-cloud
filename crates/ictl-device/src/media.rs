@@ -62,6 +62,8 @@ impl Drop for ScreenMediaStream {
 /// 所以从任何一个关键帧开始都能解
 #[derive(Debug, Clone)]
 pub struct ScreenFrame {
+    /// Monotonic source assembly time, retained across broadcast/decode queues.
+    pub received_at: Instant,
     pub key: bool,
     pub data: Arc<Vec<u8>>,
 }
@@ -73,10 +75,24 @@ pub struct ScreenFrame {
 pub struct ScreenFeed {
     frames: broadcast::WeakSender<ScreenFrame>,
     keyframe: mpsc::UnboundedSender<()>,
-    last_key: Arc<std::sync::Mutex<Option<ScreenFrame>>>,
+    last_key: Arc<std::sync::Mutex<Option<(u64, ScreenFrame)>>>,
 }
 
 impl ScreenFeed {
+    /// Test-only feed publisher, preserving the same broadcast semantics as the real
+    /// assembled RTP stream. No device, sockets or network are involved.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_channel() -> (Self, broadcast::Sender<ScreenFrame>, mpsc::UnboundedReceiver<()>) {
+        let (frames, _) = broadcast::channel(FEED_CAPACITY);
+        let (keyframe, keyframe_rx) = mpsc::unbounded_channel();
+        let feed = Self {
+            frames: frames.downgrade(),
+            keyframe,
+            last_key: Arc::new(std::sync::Mutex::new(None)),
+        };
+        (feed, frames, keyframe_rx)
+    }
+
     /// `None`: the media stream has stopped
     pub fn subscribe(&self) -> Option<broadcast::Receiver<ScreenFrame>> {
         self.frames.upgrade().map(|f| f.subscribe())
@@ -87,6 +103,12 @@ impl ScreenFeed {
         let _ = self.keyframe.send(());
     }
     pub fn last_keyframe(&self) -> Option<ScreenFrame> {
+        self.last_keyframe_with_seq().map(|(_, f)| f)
+    }
+    /// Stored keyframe with a monotonic sequence (per media stream). Byte length
+    /// cannot identify a new keyframe: a changed picture can encode to the same
+    /// length, so callers waiting for a fresh frame must compare `seq`.
+    pub fn last_keyframe_with_seq(&self) -> Option<(u64, ScreenFrame)> {
         self.last_key.lock().ok().and_then(|g| g.clone())
     }
 }
@@ -103,7 +125,7 @@ fn receive(
     our_ssrc: u32,
     frames: broadcast::Sender<ScreenFrame>,
     mut keyframe: mpsc::UnboundedReceiver<()>,
-    last_key: Arc<std::sync::Mutex<Option<ScreenFrame>>>,
+    last_key: Arc<std::sync::Mutex<Option<(u64, ScreenFrame)>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pipe = VideoPipeline::new();
@@ -112,6 +134,7 @@ fn receive(
         let (mut media_ssrc, mut first_seq, mut last_seq) = (0u32, None::<u16>, 0u16);
         let (mut received, mut fir_seq) = (0u16, 0u8);
         let mut last_keyframe_ask = None::<Instant>;
+        let mut last_key_seq = 0u64;
         let mut keyframe_wanted = false;
         let start = Instant::now();
         let mut rctl = tokio::time::interval(Duration::from_millis(50));
@@ -143,7 +166,7 @@ fn receive(
                             let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
                         }
                         if let Some(f) = done.frame {
-                            if f.key { if let Ok(mut g)=last_key.lock() { *g=Some(f.clone()); } } let _ = frames.send(f);
+                            if f.key { last_key_seq+=1; if let Ok(mut g)=last_key.lock() { *g=Some((last_key_seq, f.clone())); } } let _ = frames.send(f);
                         }
                     }
                     if pipe.take_keyframe_wanted() {
@@ -163,7 +186,7 @@ fn receive(
                             let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
                         }
                         if let Some(f) = done.frame {
-                            if f.key { if let Ok(mut g)=last_key.lock() { *g=Some(f.clone()); } } let _ = frames.send(f);
+                            if f.key { last_key_seq+=1; if let Ok(mut g)=last_key.lock() { *g=Some((last_key_seq, f.clone())); } } let _ = frames.send(f);
                         }
                     }
                     if pipe.take_keyframe_wanted() {
@@ -210,6 +233,7 @@ fn seq_less_than(a: u16, b: u16) -> bool {
 }
 
 struct ReorderPacket {
+    arrived_at: Instant,
     timestamp: u32,
     marker: bool,
     payload: Vec<u8>,
@@ -236,6 +260,7 @@ struct PendingStartupKey {
     /// Parameter sets collected strictly for `timestamp` (`[VPS, SPS, PPS]`, each with a 4-byte Annex-B start code).
     params: [Option<Vec<u8>>; 3],
     since: Instant,
+    received_at: Instant,
     packets_since: usize,
     trailing: Vec<PendingTrailing>,
 }
@@ -246,6 +271,7 @@ enum PendingTrailing {
     /// A follow-up keyframe that arrived before full parameter sets were available; validated and configured (or
     /// dropped without ACK) when the pending startup hold resolves.
     UnconfiguredKey {
+        received_at: Instant,
         ack_ts: Option<u32>,
         data: Vec<u8>,
         watched: bool,
@@ -268,6 +294,9 @@ struct VideoPipeline {
     fu_buffer: Vec<u8>,
     fu_active: bool,
     asm: Assembler,
+    // Earliest ingress of any packet belonging to the picture. Release
+    // from the reorder/parameter hold cannot move this timestamp forward.
+    picture_at: Option<(u32, Instant)>,
     /// Timestamp whose picture may have lost leading packets across a sequence gap (or an orphan FU continuation);
     /// all remaining packets with this timestamp are skipped until a contiguous packet with a new timestamp confirms
     /// the start of a complete picture.
@@ -287,6 +316,7 @@ impl VideoPipeline {
             fu_buffer: Vec::new(),
             fu_active: false,
             asm: Assembler::default(),
+            picture_at: None,
             skip_corrupt_ts: None,
             keyframe_wanted: false,
             startup_key_resolved: false,
@@ -329,6 +359,7 @@ impl VideoPipeline {
                     }
                     self.startup_reorder_since.get_or_insert(now);
                     self.reorder.entry(seq).or_insert_with(|| ReorderPacket {
+                        arrived_at: now,
                         timestamp,
                         marker,
                         payload: payload.to_vec(),
@@ -388,13 +419,13 @@ impl VideoPipeline {
         if seq == next {
             // In-order fast path: depacketize directly from the incoming slice without copying into `reorder`.
             self.next_seq = Some(next.wrapping_add(1));
-            self.process_ordered(timestamp, marker, payload, watched, now, &mut out);
+            self.process_ordered(timestamp, marker, payload, watched, now, now, &mut out);
             self.drain_in_order(watched, now, &mut out);
             self.expire_startup_if_bounded(now, &mut out);
             return out;
         }
 
-        self.reorder.entry(seq).or_insert_with(|| ReorderPacket { timestamp, marker, payload: payload.to_vec() });
+        self.reorder.entry(seq).or_insert_with(|| ReorderPacket { arrived_at: now, timestamp, marker, payload: payload.to_vec() });
         self.drain_in_order(watched, now, &mut out);
 
         // Stalled on a lost packet: skip the gap to the earliest buffered packet in modular 16-bit sequence order.
@@ -489,7 +520,7 @@ impl VideoPipeline {
             return;
         }
         let frame = if pending.watched || watched_now {
-            Some(ScreenFrame { key: true, data: Arc::new(configured_first) })
+            Some(ScreenFrame { received_at: pending.received_at, key: true, data: Arc::new(configured_first) })
         } else {
             None
         };
@@ -504,7 +535,7 @@ impl VideoPipeline {
                         out.push(done);
                     }
                 }
-                PendingTrailing::UnconfiguredKey { ack_ts, data, watched, has_own_params } => {
+                PendingTrailing::UnconfiguredKey { received_at, ack_ts, data, watched, has_own_params } => {
                     if !has_own_params
                         && let Some(configured) = prepend_params(&pending.params, &data)
                         && hevc_has_parameter_sets(&configured)
@@ -512,7 +543,7 @@ impl VideoPipeline {
                     {
                         chain_broken = false;
                         let frame = if watched || watched_now {
-                            Some(ScreenFrame { key: true, data: Arc::new(configured) })
+                            Some(ScreenFrame { received_at, key: true, data: Arc::new(configured) })
                         } else {
                             None
                         };
@@ -534,7 +565,7 @@ impl VideoPipeline {
                 break;
             };
             self.next_seq = Some(next.wrapping_add(1));
-            self.process_ordered(pkt.timestamp, pkt.marker, &pkt.payload, watched, now, out);
+            self.process_ordered(pkt.timestamp, pkt.marker, &pkt.payload, watched, now, pkt.arrived_at, out);
         }
     }
 
@@ -543,6 +574,7 @@ impl VideoPipeline {
         assembled: Assembled,
         ack_ts: Option<u32>,
         now: Instant,
+        received_at: Instant,
         out: &mut Vec<CompletedFrame>,
     ) {
         match assembled {
@@ -557,18 +589,20 @@ impl VideoPipeline {
                     watched,
                     params,
                     since: now,
+                    received_at,
                     packets_since: 0,
                     trailing: Vec::new(),
                 });
             }
             Assembled::UnconfiguredKey { data, watched, has_own_params } => {
                 if let Some(pending) = &mut self.pending_startup_key {
-                    pending.trailing.push(PendingTrailing::UnconfiguredKey { ack_ts, data, watched, has_own_params });
+                    pending.trailing.push(PendingTrailing::UnconfiguredKey { received_at, ack_ts, data, watched, has_own_params });
                 } else {
                     self.keyframe_wanted = true;
                 }
             }
-            Assembled::Ready { frame, key } => {
+            Assembled::Ready { mut frame, key } => {
+                if let Some(f) = &mut frame { f.received_at = received_at; }
                 if key {
                     self.startup_key_resolved = true;
                     // A fresh complete keyframe supersedes any stale parameter-less startup keyframe and its deltas.
@@ -590,6 +624,7 @@ impl VideoPipeline {
         payload: &[u8],
         watched: bool,
         now: Instant,
+        arrived_at: Instant,
         out: &mut Vec<CompletedFrame>,
     ) {
         if let Some(corrupt_ts) = self.skip_corrupt_ts {
@@ -605,11 +640,16 @@ impl VideoPipeline {
             let hold_startup = !self.startup_key_resolved && self.pending_startup_key.is_none();
             let queue_unconfigured = self.pending_startup_key.is_some();
             if let Some(a) = self.asm.new_timestamp_for_pipeline(timestamp, watched, hold_startup, queue_unconfigured) {
-                self.emit_assembled(a, None, now, out);
+                let received_at = self.picture_at.map_or(arrived_at, |(_, at)| at);
+                self.emit_assembled(a, None, now, received_at, out);
             }
         } else {
             self.asm.timestamp = Some(timestamp);
         }
+
+        let received_at = self.picture_at.filter(|(ts,_)| *ts == timestamp)
+            .map_or(arrived_at, |(_, at)| at.min(arrived_at));
+        self.picture_at = Some((timestamp, received_at));
 
         if !self.depacketize(timestamp, payload) {
             return;
@@ -637,7 +677,7 @@ impl VideoPipeline {
                 let hold_startup = !self.startup_key_resolved && self.pending_startup_key.is_none();
                 let queue_unconfigured = self.pending_startup_key.is_some();
                 if let Some(a) = self.asm.complete_for_pipeline(watched, hold_startup, queue_unconfigured) {
-                    self.emit_assembled(a, Some(timestamp), now, out);
+                    self.emit_assembled(a, Some(timestamp), now, received_at, out);
                 }
             }
         }
@@ -1084,7 +1124,7 @@ impl Assembler {
                 } else {
                     data
                 };
-                Some(Assembled::Ready { frame: Some(ScreenFrame { key, data: Arc::new(data) }), key })
+                Some(Assembled::Ready { frame: Some(ScreenFrame { received_at: Instant::now(), key, data: Arc::new(data) }), key })
             }
             KeyPolicy::Pipeline { hold_startup, queue_unconfigured } => {
                 if key {
@@ -1133,7 +1173,7 @@ impl Assembler {
                         return None;
                     };
                     return Some(Assembled::Ready {
-                        frame: Some(ScreenFrame { key: true, data: Arc::new(data) }),
+                        frame: Some(ScreenFrame { received_at: Instant::now(), key: true, data: Arc::new(data) }),
                         key: true,
                     });
                 }
@@ -1142,7 +1182,7 @@ impl Assembler {
                     return Some(Assembled::Ready { frame: None, key: false });
                 }
                 let data = std::mem::take(&mut self.current);
-                Some(Assembled::Ready { frame: Some(ScreenFrame { key: false, data: Arc::new(data) }), key: false })
+                Some(Assembled::Ready { frame: Some(ScreenFrame { received_at: Instant::now(), key: false, data: Arc::new(data) }), key: false })
             }
         }
     }
@@ -1283,6 +1323,76 @@ pub fn hevc_has_parameter_sets(frame: &[u8]) -> bool {
     has == [true; 3]
 }
 
+/// True only if every SPS in the Annex-B frame explicitly permits zero
+/// decoded-picture reordering at every advertised temporal sub-layer.
+/// Unknown/malformed SPS is not proof of FIFO ordering.
+pub fn hevc_no_reorder(frame: &[u8]) -> Option<bool> {
+    let mut found = false;
+    for sps in nal_units(frame).into_iter().filter(|n| nal_type(n) == Some(33)) {
+        found = true;
+        let body = if sps.starts_with(&[0, 0, 0, 1]) { &sps[4..] } else { &sps[3..] };
+        let mut rbsp = Vec::with_capacity(body.len());
+        let mut zeros = 0;
+        for &b in body.get(2..)? {
+            if zeros >= 2 && b == 3 { zeros = 0; continue; }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            rbsp.push(b);
+        }
+        let mut r = HevcSpsBits { data: &rbsp, pos: 0 };
+        r.skip(4)?; // sps_video_parameter_set_id
+        let layers = r.read(3)? as usize;
+        if layers > 6 { return None; }
+        r.skip(1)?; // temporal nesting
+        r.skip(96)?; // general profile_tier_level
+        let mut sub = Vec::with_capacity(layers);
+        for _ in 0..layers { sub.push((r.read(1)? != 0, r.read(1)? != 0)); }
+        if layers > 0 { r.skip(2 * (8-layers))?; } // reserved_zero_2bits
+        for (profile,level) in sub {
+            if profile { r.skip(88)?; }
+            if level { r.skip(8)?; }
+        }
+        r.ue()?; // sps_seq_parameter_set_id
+        let chroma = r.ue()?;
+        if chroma > 3 { return None; }
+        if chroma == 3 { r.skip(1)?; }
+        r.ue()?; r.ue()?; // dimensions
+        if r.read(1)? != 0 { for _ in 0..4 { r.ue()?; } }
+        r.ue()?; r.ue()?; r.ue()?; // bit depths, log2_max_pic_order_cnt_lsb_minus4
+        let all_layers = r.read(1)? != 0;
+        for _ in (if all_layers {0} else {layers})..=layers {
+            r.ue()?; // sps_max_dec_pic_buffering_minus1
+            let reorder = r.ue()?;
+            r.ue()?; // sps_max_latency_increase_plus1
+            if reorder != 0 { return Some(false); }
+        }
+    }
+    found.then_some(true)
+}
+
+struct HevcSpsBits<'a> { data: &'a [u8], pos: usize }
+impl HevcSpsBits<'_> {
+    fn skip(&mut self,n:usize) -> Option<()> {
+        let end=self.pos.checked_add(n)?;
+        if end>self.data.len().checked_mul(8)? { return None; }
+        self.pos=end; Some(())
+    }
+    fn read(&mut self,n:usize) -> Option<u64> {
+        if n>64 { return None; }
+        let start=self.pos; self.skip(n)?;
+        let mut v=0;
+        for bit in start..self.pos { v=(v<<1)|u64::from((self.data[bit/8]>>(7-bit%8))&1); }
+        Some(v)
+    }
+    fn ue(&mut self) -> Option<u64> {
+        let mut zeros=0;
+        while self.read(1)?==0 {
+            zeros+=1;
+            if zeros>31 { return None; }
+        }
+        Some((1u64<<zeros)-1+self.read(zeros)?)
+    }
+}
+
 /// WebCodecs 的 HEVC 编码串（例如 `hvc1.1.6.L150.B0`），从一帧（关键帧，带 SPS）里的 SPS 算出来
 pub fn hevc_codec(frame: &[u8]) -> Option<String> {
     let sps = nal_units(frame).into_iter().find(|n| nal_type(n) == Some(33))?;
@@ -1331,21 +1441,29 @@ pub(crate) async fn start(
     handshake: &mut RsdHandshake,
     display_id: i64,
     max_bitrate: u32,
+    diag_id: u64,
 ) -> Result<ScreenMediaStream> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         DeviceError::Idevice(ictl_l10n::trf!("媒体流 {what}：{e}", "media stream {what}: {e}"))
     };
 
-    let mut client = limit(ictl_l10n::text!("连接 displayservice", "connect to displayservice"), STEP, async {
+    let stage = crate::diag::Stage::start(diag_id, "media_connect", Some(STEP));
+    let client_res = limit(ictl_l10n::text!("连接 displayservice", "connect to displayservice"), STEP, async {
         DisplayServiceClient::connect_rsd(adapter, handshake)
             .await
             .map_err(|e| fail(ictl_l10n::tr!("连接 displayservice", "connect to displayservice"), &e))
     })
-    .await?;
-    let audio_udp =
-        adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定音频 UDP", "bind audio UDP"), &e))?;
-    let video_udp =
-        adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e))?;
+    .await;
+    stage.finish(client_res.is_ok());
+    let mut client = client_res?;
+    let stage = crate::diag::Stage::start(diag_id, "media_bind_udp_audio", None);
+    let audio_res = adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定音频 UDP", "bind audio UDP"), &e));
+    stage.finish(audio_res.is_ok());
+    let audio_udp = audio_res?;
+    let stage = crate::diag::Stage::start(diag_id, "media_bind_udp_video", None);
+    let video_res = adapter.bind_udp(0).await.map_err(|e| fail(ictl_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e));
+    stage.finish(video_res.is_ok());
+    let video_udp = video_res?;
     let receiver_ip = adapter.host_ip().to_string();
     let sender_ip = adapter.peer_ip().to_string();
 
@@ -1390,14 +1508,20 @@ pub(crate) async fn start(
         session,
     );
     let started = limit(ictl_l10n::text!("启动媒体流", "start the media stream"), STEP * 2, async {
-        client
+        let stage = crate::diag::Stage::start(diag_id, "media_start_audio", Some(STEP * 2));
+        let audio_res = client
             .start_media_stream(audio_params)
             .await
-            .map_err(|e| fail(ictl_l10n::tr!("启动音频流", "start the audio stream"), &e))?;
-        client
+            .map_err(|e| fail(ictl_l10n::tr!("启动音频流", "start the audio stream"), &e));
+        stage.finish(audio_res.is_ok());
+        audio_res?;
+        let stage = crate::diag::Stage::start(diag_id, "media_start_video", Some(STEP * 2));
+        let video_res = client
             .start_media_stream(params)
             .await
-            .map_err(|e| fail(ictl_l10n::tr!("启动视频流", "start the video stream"), &e))
+            .map_err(|e| fail(ictl_l10n::tr!("启动视频流", "start the video stream"), &e));
+        stage.finish(video_res.is_ok());
+        video_res
     })
     .await;
     if let Err(e) = started {
@@ -1748,6 +1872,42 @@ mod tests {
         assert!(f.key);
         assert!(hevc_has_parameter_sets(&f.data));
         assert!(nal_units(&f.data).iter().any(|n| n.ends_with(&[0x28, 0x01, 0xAF, 0xAA, 0xBB, 0xCC])));
+    }
+
+    #[test]
+    fn reordered_complete_picture_must_keep_earlier_packet_arrival() {
+        let f0=build_ap(&[TEST_VPS,TEST_SPS,TEST_PPS,&[0x28,0x01,0x81]]);
+        let delta=[0x02u8,0x01,0x90,0x33];
+        let mut p=VideoPipeline::new();
+        let t=Instant::now()-Duration::from_millis(50);
+        assert_eq!(p.push_at(1,100,true,&f0,true,t).len(),1);
+        assert!(p.push_at(3,300,true,&delta,true,t+Duration::from_millis(5)).is_empty());
+        let request=t+Duration::from_millis(10);
+        let out=p.push_at(2,200,true,&delta,true,t+Duration::from_millis(20));
+        assert_eq!(out.len(),2);
+        let early=out[1].frame.as_ref().unwrap();
+        println!("reorder buffered frame before request: {}",early.received_at<request);
+        assert!(early.received_at<request,"reorder buffer released a pre-request picture as fresh");
+    }
+
+    #[test]
+    fn late_startup_config_must_not_retimestamp_held_keyframes() {
+        let params=build_ap(&[TEST_VPS, TEST_SPS, TEST_PPS]);
+        let mut p=VideoPipeline::new();
+        let t=Instant::now()-Duration::from_millis(50);
+        let old=&[0x28u8,0x01,0xAF,0x11];
+        let later=&[0x28u8,0x01,0xBF,0x33];
+        assert!(p.push_at(11,100,true,old,true,t).is_empty());
+        assert!(p.push_at(12,200,true,later,true,t+Duration::from_millis(5)).is_empty());
+        let request=t+Duration::from_millis(10);
+        let out=p.push_at(10,100,false,&params,true,t+Duration::from_millis(20));
+        assert_eq!(out.len(),2);
+        for done in out {
+            let f=done.frame.unwrap();
+            println!("held keyframe source_before_request={} late_by_us={:?}",f.received_at < request,
+                f.received_at.checked_duration_since(request).map(|d|d.as_micros()));
+            assert!(f.received_at<request,"late parameter configuration relabelled old keyframe");
+        }
     }
 
     /// P2/P3 regression: when the initial IDR's VPS/SPS/PPS aggregation packet arrives after slice 1 (either before

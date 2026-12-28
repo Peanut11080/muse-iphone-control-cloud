@@ -1132,7 +1132,7 @@ mod tests {
         let idr = [0u8, 0, 0, 1, 0x28, 0x01, 0xAF];
 
         // 1. Bare IDR without any parameter sets: skipped, need_key stays true, asks for a fresh keyframe.
-        let bare_key = ictl_device::ScreenFrame { key: true, data: Arc::new(idr.to_vec()) };
+        let bare_key = ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: true, data: Arc::new(idr.to_vec()) };
         let (out, ask) = encode_screen_frame(&bare_key, &mut need_key, &mut codec);
         assert!(out.is_none(), "bare keyframe must not be emitted");
         assert!(ask, "must request a fresh keyframe when codec config is still unknown");
@@ -1140,7 +1140,7 @@ mod tests {
         assert!(codec.is_none());
 
         // 2. SPS + PPS + IDR missing VPS (even though `hevc_codec` can parse SPS): MUST still be rejected!
-        let missing_vps = ictl_device::ScreenFrame { key: true, data: Arc::new([sps.as_slice(), &pps, &idr].concat()) };
+        let missing_vps = ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: true, data: Arc::new([sps.as_slice(), &pps, &idr].concat()) };
         assert!(ictl_device::hevc_codec(&missing_vps.data).is_some(), "SPS alone still yields codec string");
         let (out, ask) = encode_screen_frame(&missing_vps, &mut need_key, &mut codec);
         assert!(out.is_none(), "keyframe missing VPS must not be emitted to new subscribers");
@@ -1149,7 +1149,7 @@ mod tests {
         assert!(codec.is_none(), "codec must not latch from a VPS-less keyframe");
 
         // 3. VPS + SPS + IDR missing PPS: MUST also be rejected.
-        let missing_pps = ictl_device::ScreenFrame { key: true, data: Arc::new([vps.as_slice(), &sps, &idr].concat()) };
+        let missing_pps = ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: true, data: Arc::new([vps.as_slice(), &sps, &idr].concat()) };
         let (out, ask) = encode_screen_frame(&missing_pps, &mut need_key, &mut codec);
         assert!(out.is_none(), "keyframe missing PPS must not be emitted");
         assert!(ask);
@@ -1157,7 +1157,7 @@ mod tests {
         assert!(codec.is_none());
 
         // 4. Subsequent delta while still waiting for a decodable keyframe: skipped.
-        let delta = ictl_device::ScreenFrame { key: false, data: Arc::new(vec![0, 0, 0, 1, 0x02, 0x01, 0x90]) };
+        let delta = ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: false, data: Arc::new(vec![0, 0, 0, 1, 0x02, 0x01, 0x90]) };
         let (out, ask) = encode_screen_frame(&delta, &mut need_key, &mut codec);
         assert!(out.is_none());
         assert!(!ask);
@@ -1165,7 +1165,7 @@ mod tests {
 
         // 5. Complete keyframe carrying VPS + SPS + PPS + IDR: emits Config + Key and clears need_key.
         let good_key =
-            ictl_device::ScreenFrame { key: true, data: Arc::new([vps.as_slice(), &sps, &pps, &idr].concat()) };
+            ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: true, data: Arc::new([vps.as_slice(), &sps, &pps, &idr].concat()) };
         let (out, ask) = encode_screen_frame(&good_key, &mut need_key, &mut codec);
         assert!(out.is_some(), "decodable keyframe with VPS+SPS+PPS must emit Config + Key");
         assert!(!ask);
@@ -1207,7 +1207,7 @@ mod tests {
         data.extend_from_slice(&pps);
         data.extend_from_slice(&idr);
         data.resize(data.len() + extra_bytes, 0xAA);
-        ictl_device::ScreenFrame { key: true, data: Arc::new(data) }
+        ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: true, data: Arc::new(data) }
     }
 
     #[tokio::test]
@@ -1358,7 +1358,7 @@ mod tests {
 
                 rot_tx.send(Some(90)).unwrap();
                 let delta_bytes = vec![0u8, 0, 0, 1, 0x02, 0x01, 0x90];
-                frame_tx.send(ictl_device::ScreenFrame { key: false, data: Arc::new(delta_bytes.clone()) }).unwrap();
+                frame_tx.send(ictl_device::ScreenFrame { received_at: std::time::Instant::now(), key: false, data: Arc::new(delta_bytes.clone()) }).unwrap();
 
                 let mut got_info = false;
                 let mut got_delta = false;

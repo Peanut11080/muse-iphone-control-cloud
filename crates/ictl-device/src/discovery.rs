@@ -1477,7 +1477,7 @@ mod tests {
 async fn rp_keep_alive(shared: Arc<Shared>, udid: String, round_id: u32, address: SocketAddr) {
     let ep = Endpoint { udid: udid.clone(), device_id: round_id, link: Link::Wifi, network_address: Some(address) };
     crate::rp::log(&format!("attach round {round_id} for {udid} via RemotePairing at {}", address.ip()));
-    match crate::rp::passcode_locked().await {
+    match crate::rp::passcode_locked_as("keep_alive_attach").await {
         Ok(_) => {
             crate::rp::log(&format!("attach round {round_id} for {udid} OK, keep-alive started"));
         }
@@ -1503,9 +1503,9 @@ async fn rp_keep_alive(shared: Arc<Shared>, udid: String, round_id: u32, address
     shared.attached(&ep);
     loop {
         tokio::time::sleep(Duration::from_secs(20)).await;
-        if let Err(e) = crate::rp::passcode_locked().await {
+        if let Err(e) = crate::rp::passcode_locked_as("keep_alive").await {
             crate::rp::log(&format!("keep-alive probe for {udid} FAILED: {e}"));
-            crate::rp::invalidate().await;
+            crate::rp::invalidate_as("keep_alive").await;
             shared.lost(&ep, LostReason::Disconnected(e.to_string()));
             return;
         }

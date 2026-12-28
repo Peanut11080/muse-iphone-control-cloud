@@ -175,7 +175,7 @@ impl NetworkSession {
 /// surfaces in ~30s instead of hanging for hours on half-open sockets.
 #[cfg(all(any(feature = "usbmuxd", feature = "tcp"), not(target_arch = "wasm32")))]
 fn configure_tcp_liveness(socket: &tokio::net::TcpStream) {
-    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(15));
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(5));
     #[cfg(any(
         target_os = "android",
         target_os = "dragonfly",
@@ -187,8 +187,8 @@ fn configure_tcp_liveness(socket: &tokio::net::TcpStream) {
         target_os = "windows",
     ))]
     let keepalive = keepalive
-        .with_interval(Duration::from_secs(5))
-        .with_retries(3);
+        .with_interval(Duration::from_secs(2))
+        .with_retries(2);
 
     let sock_ref = socket2::SockRef::from(socket);
     let _ = sock_ref.set_tcp_keepalive(&keepalive);
@@ -198,7 +198,7 @@ fn configure_tcp_liveness(socket: &tokio::net::TcpStream) {
         target_os = "fuchsia",
         target_os = "linux",
     ))]
-    let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+    let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(10)));
 }
 
 #[cfg(all(any(feature = "usbmuxd", feature = "tcp"), target_arch = "wasm32"))]
