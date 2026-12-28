@@ -16,6 +16,7 @@ pub mod ax;
 pub mod ddi;
 pub mod discovery;
 pub mod display;
+mod diag;
 mod endpoint;
 pub mod hid;
 mod kept;
@@ -54,7 +55,7 @@ pub use hid::{Button, HidSession};
 pub use ictl_types::{DeviceInfo, ScreenSize};
 pub use ictl_ui::Rotation;
 pub use idevice::usbmuxd::UsbmuxdAddr;
-pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets};
+pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec, hevc_has_parameter_sets, hevc_no_reorder};
 pub use watch::{MuxEvent, watch_endpoints, watch_endpoints_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
@@ -659,8 +660,9 @@ impl Device {
                 Ok(info)
             }
             Link::Wifi if rp::enabled() => {
-                let mut lockdown = rp::lockdown().await?;
+                let (mut lockdown, ticket) = rp::lockdown_ticketed_as("info").await?;
                 let (info, _healthy) = read_device_info(&self.udid, &mut lockdown).await?;
+                ticket.check()?;
                 Ok(info)
             }
             Link::Wifi => info_wifi_on(&self.udid, &*self.provider, &self.provider.kept).await,
@@ -672,7 +674,10 @@ impl Device {
     pub async fn installed_profiles(&self) -> Result<Vec<Vec<u8>>> {
         limit(ictl_l10n::text!("读描述文件", "read provisioning profiles"), QUERY, async {
             if rp::enabled() && self.link == Link::Wifi {
-                return Ok(rp::service::<MisagentClient>().await?.copy_all().await?);
+                let (mut c, ticket) = rp::service_ticketed_as::<MisagentClient>("installed_profiles").await?;
+                let out = c.copy_all().await?;
+                ticket.check()?;
+                return Ok(out);
             }
             Ok(self.connect_service::<MisagentClient>().await?.copy_all().await?)
         })
@@ -682,7 +687,10 @@ impl Device {
     pub async fn developer_mode_enabled(&self) -> Result<bool> {
         limit(ictl_l10n::text!("查开发者模式", "check Developer Mode"), QUERY, async {
             if rp::enabled() && self.link == Link::Wifi {
-                return Ok(rp::service::<AmfiClient>().await?.get_developer_mode_status().await?);
+                let (mut c, ticket) = rp::service_ticketed_as::<AmfiClient>("developer_mode").await?;
+                let out = c.get_developer_mode_status().await?;
+                ticket.check()?;
+                return Ok(out);
             }
             Ok(self.connect_service::<AmfiClient>().await?.get_developer_mode_status().await?)
         })
@@ -708,17 +716,25 @@ impl Device {
 
     async fn open_rp_tunnel(&self) -> Result<Tunnel> {
         limit(ictl_l10n::text!("建隧道", "open the tunnel"), Duration::from_secs(240), async {
-            let (adapter, handshake) = rp::fresh_tunnel().await?;
+            let (adapter, handshake, shared_lease, lease) = rp::fresh_session_tunnel().await?;
             if !matches!(adapter.peer_ip(), std::net::IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none()) {
                 return Err(DeviceError::Idevice("invalid tunnel peer IPv6 address".into()));
             }
             Ok(Tunnel {
                 adapter,
+                shared_lease,
+                lease: Some(lease),
                 handshake,
                 hid: None,
                 ax: None,
                 ax_cache: ax::SpringBoardCache::default(),
                 screenshots: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_png: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_close_delay: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_next_hid: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
                 display_info: None,
@@ -754,11 +770,19 @@ impl Device {
             let handshake = RsdHandshake::new(stream).await?;
             Ok(Tunnel {
                 adapter,
+                shared_lease: false,
+                lease: None,
                 handshake,
                 hid: None,
                 ax: None,
                 ax_cache: ax::SpringBoardCache::default(),
                 screenshots: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_png: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_close_delay: None,
+                #[cfg(any(test, feature = "test-hooks"))]
+                test_next_hid: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
                 display_info: None,
@@ -776,16 +800,20 @@ impl Device {
     /// 刷误报 WARN 并在中途 `Error` 时静默返回截断列表。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(ictl_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
-            let mut proxy = if rp::enabled() && self.link == Link::Wifi {
-                rp::service::<InstallationProxyClient>().await?
+            let (mut proxy, ticket) = if rp::enabled() && self.link == Link::Wifi {
+                let (c, t) = rp::service_ticketed_as::<InstallationProxyClient>("installation_proxy").await?;
+                (c, Some(t))
             } else {
-                self.connect_service::<InstallationProxyClient>().await?
+                (self.connect_service::<InstallationProxyClient>().await?, None)
             };
             let mut cmd = plist::Dictionary::new();
             cmd.insert("Command".into(), plist::Value::String("Browse".into()));
             cmd.insert("ClientOptions".into(), browse_apps_options(include_system));
             send_idevice_plist(&mut proxy.idevice, &plist::Value::Dictionary(cmd)).await?;
             let raw = collect_browse_apps(&mut proxy.idevice).await?;
+            if let Some(ticket) = &ticket {
+                ticket.check()?;
+            }
             Ok(apps::parse_apps_list(raw))
         })
         .await
@@ -827,12 +855,16 @@ impl Device {
     /// Removes an app by bundle ID (installation_proxy)
     pub async fn uninstall(&self, bundle_id: &str) -> Result<()> {
         limit(ictl_l10n::text!("卸载", "uninstall"), Duration::from_secs(120), async {
-            let mut proxy = if rp::enabled() && self.link == Link::Wifi {
-                rp::service::<InstallationProxyClient>().await?
+            let (mut proxy, ticket) = if rp::enabled() && self.link == Link::Wifi {
+                let (c, t) = rp::service_ticketed_as::<InstallationProxyClient>("installation_proxy").await?;
+                (c, Some(t))
             } else {
-                self.connect_service::<InstallationProxyClient>().await?
+                (self.connect_service::<InstallationProxyClient>().await?, None)
             };
             proxy.uninstall(bundle_id, None).await?;
+            if let Some(ticket) = &ticket {
+                ticket.check()?;
+            }
             Ok(())
         })
         .await
@@ -913,10 +945,16 @@ pub(crate) async fn info_wifi_on(
     kept: &std::sync::Mutex<kept::Kept>,
 ) -> Result<DeviceInfo> {
     // Bind `held` in its own statement so the MutexGuard drops BEFORE awaiting (never hold across `.await`).
+    let generation = kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen();
     let held = kept.lock().unwrap_or_else(|p| p.into_inner()).take_lockdown(std::time::Instant::now());
     if let Some(mut held) = held {
         if let Ok(Some(info)) = tokio::time::timeout(kept::KEPT_TRY, read_info_kept(udid, &mut held.client)).await {
-            kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(held, std::time::Instant::now());
+            let held = kept::Held { client: held, used: std::time::Instant::now() };
+            if !kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown_if(generation, held) {
+                return Err(DeviceError::Idevice(
+                    "kept connection cleared while query was in flight".into(),
+                ));
+            }
             return Ok(info);
         }
         drop(held);
@@ -925,7 +963,16 @@ pub(crate) async fn info_wifi_on(
     let mut fresh = kept::open_paired_lockdown_on(provider, &pairing).await?;
     let (info, healthy) = read_device_info(udid, &mut fresh.client).await?;
     if healthy {
-        kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown(fresh, std::time::Instant::now());
+        let held = kept::Held { client: fresh, used: std::time::Instant::now() };
+        if !kept.lock().unwrap_or_else(|p| p.into_inner()).put_lockdown_if(generation, held) {
+            return Err(DeviceError::Idevice(
+                "kept connection cleared while query was in flight".into(),
+            ));
+        }
+    } else if kept.lock().unwrap_or_else(|p| p.into_inner()).lockdown_gen() != generation {
+        return Err(DeviceError::Idevice(
+            "kept connection cleared while query was in flight".into(),
+        ));
     }
     Ok(info)
 }
@@ -1030,9 +1077,10 @@ async fn write_back(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
     items: &[pasteboard::Item],
+    lease: &Option<rp::LeaseTicket>,
 ) -> ClipboardRestore {
     match limit(ictl_l10n::text!("还原剪贴板", "restore the pasteboard"), Duration::from_secs(10), async {
-        pasteboard.write(adapter, handshake, items).await
+        pasteboard.write(adapter, handshake, items, lease).await
     })
     .await
     {
@@ -1048,6 +1096,14 @@ async fn write_back(
 /// 所以不要直接丢掉 `Tunnel`，用 [`Tunnel::close`]。
 pub struct Tunnel {
     adapter: AdapterHandle,
+    /// Other lease holders share this adapter (see rp::fresh_session_tunnel):
+    /// close() must only release this lease, never Die the adapter.
+    shared_lease: bool,
+    /// Lease generation ticket (RP tunnels): checked before opening any
+    /// service or submitting input, so a revoked generation cannot reach
+    /// the phone even through a detached connector/HID clone. `None` for
+    /// USB tunnels, which have no lease registry.
+    lease: Option<rp::LeaseTicket>,
     handshake: RsdHandshake,
     hid: Option<HidSession>,
     /// remoteAXService（[`ax`]），用时才开
@@ -1056,6 +1112,14 @@ pub struct Tunnel {
     ax_cache: ax::SpringBoardCache,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）；每次调用前 `take()` 保证取消安全
     screenshots: Option<kept::Held<ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_png: Option<(std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::sync::oneshot::Receiver<Result<Vec<u8>>>)>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_close_delay: Option<Duration>,
+    /// Session the next [`Tunnel::hid`] open installs instead of opening
+    /// one on a phone (offline rebuild tests).
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_next_hid: Option<HidSession>,
     /// AppService 的复用连接（[`Tunnel::processes`]、[`Tunnel::launch_foreground`]、[`Tunnel::signal`]）；
     /// 每次调用前 `take()` 保证取消安全
     app_service: Option<kept::Held<AppServiceClient<Box<dyn idevice::ReadWrite>>>>,
@@ -1073,15 +1137,36 @@ pub struct Tunnel {
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
 /// (docs/dev/wifi.md 5.5). Dead once the tunnel is closed
-#[derive(Debug, Clone)]
-pub struct TunnelConnector(AdapterHandle);
+pub struct TunnelConnector {
+    adapter: AdapterHandle,
+    lease: Option<rp::LeaseTicket>,
+}
+
+impl std::fmt::Debug for TunnelConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelConnector").finish_non_exhaustive()
+    }
+}
+
+impl Clone for TunnelConnector {
+    fn clone(&self) -> Self {
+        Self { adapter: self.adapter.clone(), lease: self.lease.clone() }
+    }
+}
 
 impl TunnelConnector {
     pub async fn connect(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
-        limit(ictl_l10n::text!("经隧道连接", "connect through the tunnel"), QUERY, async {
-            Ok(Box::new(self.0.clone().connect(port).await?) as Box<dyn idevice::ReadWrite>)
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        let stream = limit(ictl_l10n::text!("经隧道连接", "connect through the tunnel"), QUERY, async {
+            Ok(Box::new(self.adapter.clone().connect(port).await?) as Box<dyn idevice::ReadWrite>)
         })
-        .await
+        .await?;
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        Ok(stream)
     }
 }
 
@@ -1093,7 +1178,16 @@ impl Tunnel {
     }
 
     pub fn connector(&self) -> TunnelConnector {
-        TunnelConnector(self.adapter.clone())
+        TunnelConnector { adapter: self.adapter.clone(), lease: self.lease.clone() }
+    }
+
+    /// Generation gate: refuse service opens / input submission when this
+    /// tunnel's lease generation has been revoked.
+    pub(crate) fn check_lease(&self) -> Result<()> {
+        match &self.lease {
+            Some(lease) => lease.check(),
+            None => Ok(()),
+        }
     }
 
     /// Whether the underlying userspace TCP/TUN adapter driver task has already exited.
@@ -1110,6 +1204,8 @@ impl Tunnel {
         let ip = |n: u16| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, n));
         let tunnel = Self {
             adapter: idevice::tcp::adapter::Adapter::new(Box::new(ours), ip(1), ip(2)).to_async_handle(),
+            shared_lease: false,
+            lease: None,
             handshake: RsdHandshake {
                 services: Default::default(),
                 protocol_version: 0,
@@ -1120,6 +1216,12 @@ impl Tunnel {
             ax: None,
             ax_cache: ax::SpringBoardCache::default(),
             screenshots: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_png: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_close_delay: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_next_hid: None,
             app_service: None,
             pasteboard: pasteboard::PasteboardPool::default(),
             display_info: None,
@@ -1128,6 +1230,16 @@ impl Tunnel {
             ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         };
         (tunnel, theirs)
+    }
+
+    /// Only for offline daemon tests: inject the capture response after the
+    /// daemon's timeout boundary, not the actual identity or transport.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_png_for_test(&mut self, rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>>>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>, close_delay: Duration) {
+        self.test_png = Some((calls, rx));
+        self.test_close_delay = Some(close_delay);
     }
 
     /// Sets which display this tunnel targets (`IPHONE_CONTROL_DISPLAY`).
@@ -1142,6 +1254,22 @@ impl Tunnel {
         self.display.listed(std::time::Instant::now(), list, &self.display_wish);
     }
 
+    /// Test-only: install an already-open HID session (see
+    /// [`HidSession::for_test`]) without a phone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_hid_for_test(&mut self, hid: HidSession) {
+        self.hid = Some(hid);
+    }
+
+    /// Test-only: the session the next [`Tunnel::hid`] open installs,
+    /// simulating a successful (re)open during offline tests.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_next_hid_for_test(&mut self, hid: HidSession) {
+        self.test_next_hid = Some(hid);
+    }
+
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)
@@ -1149,27 +1277,37 @@ impl Tunnel {
 
     /// 已挂载的开发者镜像版本，未挂载返回 None
     pub async fn ddi_mounted(&mut self) -> Result<Option<String>> {
-        limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), Duration::from_secs(20), async {
+        self.check_lease()?;
+        let r = limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), Duration::from_secs(20), async {
             Ok(installed_ddi(&mut self.adapter, &mut self.handshake).await?.map(|c| c.version))
         })
-        .await
+        .await;
+        self.check_lease()?;
+        r
     }
 
     /// 个性化并安装开发者镜像。`restore_dir` 见 [`ddi::ensure_cache`]
     pub async fn mount_ddi(&mut self, restore_dir: &Path) -> Result<String> {
+        self.check_lease()?;
         let assets = Cryptex1Assets::load(restore_dir).await?;
+        self.check_lease()?;
         // 含 TSS 联网签票
-        limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
+        let r = limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
             Ok(install_ddi(&mut self.adapter, &mut self.handshake, &assets).await?.version)
         })
-        .await
+        .await;
+        // Already-sent mount cannot be recalled; a revoke during it is
+        // reported as an error (result unknown), never as new health.
+        self.check_lease()?;
+        r
     }
 
     /// The screen in the format the phone calls `format` (`requestedFormat`). Probed on iOS 27.2.1 (iPhone 15 Pro Max)
     /// and iPadOS 26.7.3: Apple's `ScreenshotImageFormat` enum only accepts `"png"` and rejects `jpeg`, `jpg`, `heic`,
     /// `heif`, `tiff`, `bmp`, `webp`, `avif`, and `raw` with `Cannot initialize ScreenshotImageFormat from invalid String value`.
     pub async fn screenshot_as(&mut self, format: &str) -> Result<Vec<u8>> {
-        limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
+        self.check_lease()?;
+        let r = limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             let port = self
                 .handshake
                 .services
@@ -1192,7 +1330,9 @@ impl Tunnel {
                 _ => Err(DeviceError::Idevice("the screenshot came without an image".into())),
             }
         })
-        .await
+        .await;
+        self.check_lease()?;
+        r
     }
 
     /// The screen as PNG, on the screen capture service's connection kept from the last time: the first request on
@@ -1201,23 +1341,55 @@ impl Tunnel {
     /// Cancellation safety: the kept connection is `take()`n out *before* awaiting and only restored after a complete
     /// `Ok` round-trip, so an outer timeout never leaves a half-read RemoteXPC stream in the pool.
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+        self.check_lease()?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some((calls, rx)) = self.test_png.take() {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let r = rx.await.unwrap_or_else(|_| Err(DeviceError::Idevice("synthetic capture disconnected".into())));
+            self.check_lease()?;
+            return r;
+        }
         // the display in use on a phone with more than one (a foldable); None: the primary one, as before
+        let target_stage = diag::DistinguishStage::start(
+            "screenshot_png", "png_target_display", "session", -1, 0);
         let target = self.target_display().await.map(|d| d.unique_id);
+        target_stage.finish(true);
         let target = target.as_deref();
+        // Re-check after the display query: a revoke that landed while it
+        // was in flight must not let the capture proceed on a kept/new
+        // service connection.
+        self.check_lease()?;
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             if let Some(mut h) = self.screenshots.take().filter(kept::Held::fresh) {
-                match h.client.take_screenshot(target, ImageFormat::Png).await {
+                let kept_stage = diag::DistinguishStage::start(
+                    "screenshot_png", "kept_take_screenshot", "session", -1, 0);
+                let kept_result = h.client.take_screenshot(target, ImageFormat::Png).await;
+                kept_stage.finish(kept_result.is_ok());
+                match kept_result {
                     Ok(png) => {
+                        self.check_lease()?;
                         self.screenshots = Some(kept::Held::new(h.client));
                         return Ok(png);
                     }
                     Err(e) => {
+                        // No fresh service open after a revoke.
+                        self.check_lease()?;
                         tracing::debug!("screenshot on the kept connection failed, connecting again: {e}");
                     }
                 }
             }
-            let mut c = ScreenCaptureServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let png = c.take_screenshot(target, ImageFormat::Png).await?;
+            let connect_stage = diag::DistinguishStage::start(
+                "screenshot_png", "new_connect_rsd", "session", -1, 0);
+            let connect_result =
+                ScreenCaptureServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await;
+            connect_stage.finish(connect_result.is_ok());
+            let mut c = connect_result?;
+            let take_stage = diag::DistinguishStage::start(
+                "screenshot_png", "take_screenshot", "session", -1, 0);
+            let take_result = c.take_screenshot(target, ImageFormat::Png).await;
+            take_stage.finish(take_result.is_ok());
+            let png = take_result?;
+            self.check_lease()?;
             self.screenshots = Some(kept::Held::new(c));
             Ok(png)
         })
@@ -1227,11 +1399,28 @@ impl Tunnel {
     /// HID 会话；没有就开一个：先启动显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），再连
     /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
     pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {
+        self.check_lease()?;
         if self.hid.is_none() {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(mut h) = self.test_next_hid.take() {
+                h.lease = self.lease.clone();
+                self.hid = Some(h);
+            }
+        }
+        if self.hid.is_none() {
+            let diag_id = diag::next_diag_id();
             // the HID gate's screen stream must be for the display in use, or touches go nowhere (a foldable)
+            let stage = diag::Stage::start(diag_id, "hid_target_display", Some(Duration::from_secs(5)));
             let display = self.target_display().await;
+            stage.finish(true);
             // 各步自带时限（见 HidSession::open）：不能在这里整体取消，否则起来一半的媒体流没人停
-            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display).await?;
+            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display, diag_id, self.lease.clone()).await?;
+            if let Err(e) = self.check_lease() {
+                // Opened during a revoke: stop its media stream (cleanup)
+                // and do not install it as the current session.
+                let _ = h.close().await;
+                return Err(e);
+            }
             self.hid = Some(h);
         }
         let h = self.hid.as_mut().expect("刚建好");
@@ -1246,6 +1435,9 @@ impl Tunnel {
     /// The display screenshots and HID go to on a phone with more than one ([`display`]): the active one, or the one
     /// `IPHONE_CONTROL_DISPLAY` names. Asked at most every 1.5 s (`DISPLAY_TTL`); `None` on a phone with one display (old behaviour)
     pub async fn target_display(&mut self) -> Option<display::DeviceDisplay> {
+        if self.check_lease().is_err() {
+            return None;
+        }
         let wish = self.display_wish.clone();
         if let display::Next::Known(d) = self.display.next(std::time::Instant::now(), &wish) {
             return d;
@@ -1256,14 +1448,18 @@ impl Tunnel {
             }
             return None;
         }
+        if self.check_lease().is_err() {
+            return None;
+        }
         match self.list_displays().await {
-            Ok(list) => match self.display.listed(std::time::Instant::now(), &list, &wish) {
+            Ok(list) if self.check_lease().is_ok() => match self.display.listed(std::time::Instant::now(), &list, &wish) {
                 Some((summary, true)) => tracing::warn!("Displays: {summary}"),
                 Some((summary, false)) => tracing::info!("Displays: {summary}"),
                 None => {}
             },
+            Ok(_) => return None,
             Err(e) => {
-                if self.display.failed(std::time::Instant::now(), &wish) {
+                if self.check_lease().is_ok() && self.display.failed(std::time::Instant::now(), &wish) {
                     tracing::warn!(
                         "Listing the phone's displays failed (keeping the last choice, asking less often): {e}"
                     );
@@ -1294,39 +1490,60 @@ impl Tunnel {
 
     /// The phone's displays (CoreDevice `getdisplayinfo`), on the connection kept from the last time
     pub async fn list_displays(&mut self) -> Result<Vec<display::DeviceDisplay>> {
+        self.check_lease()?;
         let started = std::time::Instant::now();
         let mut kept_connection = false;
         let raw = limit(ictl_l10n::text!("查询显示屏", "list the displays"), Duration::from_secs(5), async {
             if let Some(mut h) = self.display_info.take().filter(kept::Held::fresh) {
-                match h
+                let kept_stage = diag::DistinguishStage::start(
+                    "list_displays", "display_info_kept_invoke", "session", -1, 0);
+                let kept_result = h
                     .client
                     .invoke_with_plist_action(
                         display::DISPLAY_INFO_FEATURE,
                         plist::Dictionary::new(),
                         display::DISPLAY_INFO_ACTION,
                     )
-                    .await
-                {
+                    .await;
+                kept_stage.finish(kept_result.is_ok());
+                match kept_result {
                     Ok(v) => {
+                        self.check_lease()?;
                         self.display_info = Some(kept::Held::new(h.client));
                         kept_connection = true;
                         return Ok(v);
                     }
-                    Err(e) => tracing::debug!("display info on the kept connection failed, connecting again: {e}"),
+                    Err(e) => {
+                        self.check_lease()?;
+                        tracing::debug!("display info on the kept connection failed, connecting again: {e}")
+                    }
                 }
             }
             let port = self
                 .display_info_port()
                 .ok_or_else(|| DeviceError::Idevice("the phone offers no display info service".into()))?;
-            let stream: Box<dyn idevice::ReadWrite> = Box::new(self.adapter.connect(port).await?);
-            let mut c = idevice::core_device::CoreDeviceServiceClient::new(stream).await?;
-            let v = c
+            let connect_stage = diag::DistinguishStage::start(
+                "list_displays", "display_info_new_connect", "session", -1, 0);
+            let connect_result = async {
+                let stream: Box<dyn idevice::ReadWrite> =
+                    Box::new(self.adapter.connect(port).await?);
+                idevice::core_device::CoreDeviceServiceClient::new(stream).await
+            }
+            .await;
+            connect_stage.finish(connect_result.is_ok());
+            let mut c = connect_result?;
+            let invoke_stage = diag::DistinguishStage::start(
+                "list_displays", "display_info_new_invoke", "session", -1, 0);
+            let invoke_result = c
                 .invoke_with_plist_action(
                     display::DISPLAY_INFO_FEATURE,
                     plist::Dictionary::new(),
                     display::DISPLAY_INFO_ACTION,
                 )
-                .await?;
+                .await;
+            invoke_stage.finish(invoke_result.is_ok());
+            let v = invoke_result?;
+            self.check_lease()?;
             self.display_info = Some(kept::Held::new(c));
             Ok(v)
         })
@@ -1359,6 +1576,9 @@ impl Tunnel {
 
     /// The HID session if it is already open (no request to the phone)
     pub fn open_hid(&mut self) -> Option<&mut HidSession> {
+        if self.check_lease().is_err() {
+            return None;
+        }
         self.hid.as_mut()
     }
 
@@ -1373,7 +1593,9 @@ impl Tunnel {
     /// 不粘，所以这里不还原：调用方等弹窗答完再用返回的 [`PendingRestore`] 调 [`Self::restore_pasteboard`]。
     /// 手机不确认按键，没有输入框获得焦点时什么也粘不上，结果要看屏幕
     pub async fn paste_text(&mut self, text: &str) -> Result<Option<PendingRestore>> {
-        let Tunnel { adapter, handshake, hid, pasteboard, .. } = self;
+        self.check_lease()?;
+        let Tunnel { adapter, handshake, hid, pasteboard, lease, .. } = self;
+        let lease = lease.clone();
         let Some(hid) = hid.as_mut() else {
             return Err(DeviceError::InvalidInput(ictl_l10n::text!("HID 会话没开", "The HID session isn't open")));
         };
@@ -1385,15 +1607,15 @@ impl Tunnel {
         }
         // 读不出来不影响粘贴；连接卡住时别等太久
         let saved = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
-            pasteboard.read(adapter, handshake).await
+            pasteboard.read(adapter, handshake, &lease).await
         })
         .await
         .ok()
         .and_then(|c| c.items);
         let ours = pasteboard::text_items(text);
         let written = limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
-            pasteboard.write(adapter, handshake, &ours).await?;
-            pasteboard.read(adapter, handshake).await
+            pasteboard.write(adapter, handshake, &ours, &lease).await?;
+            pasteboard.read(adapter, handshake, &lease).await
         })
         .await
         .map_err(|e| {
@@ -1405,12 +1627,17 @@ impl Tunnel {
         if written.text.as_deref() != Some(text) {
             // 还没粘贴，马上写回
             if let Some(items) = &saved {
-                write_back(pasteboard, adapter, handshake, items).await;
+                // Cleanup restore of the original clipboard: exempt from
+                // the lease gate, like finger/modifier release.
+                write_back(pasteboard, adapter, handshake, items, &None).await;
             }
             return Err(DeviceError::PasteNotSent(ictl_l10n::text!(
                 "文字写进剪贴板后读回来对不上，没有粘贴",
                 "The text read back from the pasteboard didn't match what was written; nothing was pasted"
             )));
+        }
+        if let Some(lease) = &lease {
+            lease.check()?;
         }
         hid.paste_shortcut().await.map_err(|e| {
             DeviceError::Idevice(ictl_l10n::trf!(
@@ -1418,21 +1645,37 @@ impl Tunnel {
                 "Pressing Cmd-V failed (it may have gone through; take a screenshot first): {e}"
             ))
         })?;
+        // Paste already sent cannot be recalled; revoke during it is an
+        // error (daemon classifies non-PasteNotSent as Delivery::Unknown).
+        if let Some(lease) = &lease {
+            lease.check()?;
+        }
         Ok(saved.map(|items| PendingRestore { items, text: text.to_owned(), change_count: written.change_count }))
     }
 
     /// 把 [`Self::paste_text`] 存下的原剪贴板写回去。剪贴板已经不是粘贴的那段文字（期间有人复制了别的）就不动它
     pub async fn restore_pasteboard(&mut self, p: PendingRestore) -> ClipboardRestore {
-        let Tunnel { adapter, handshake, pasteboard, .. } = self;
+        if let Err(e) = self.check_lease() {
+            return ClipboardRestore::Failed(e.to_string());
+        }
+        let Tunnel { adapter, handshake, pasteboard, lease, .. } = self;
+        let lease = lease.clone();
         let now = limit(ictl_l10n::text!("读剪贴板", "read the pasteboard"), Duration::from_secs(5), async {
-            pasteboard.read(adapter, handshake).await
+            pasteboard.read(adapter, handshake, &lease).await
         })
         .await;
         match now {
             Ok(now) if now.text.as_deref() != Some(p.text.as_str()) || now.change_count != p.change_count => {
                 ClipboardRestore::ChangedMeanwhile
             }
-            Ok(_) => write_back(pasteboard, adapter, handshake, &p.items).await,
+            Ok(_) => {
+                if let Some(lease) = &lease
+                    && let Err(e) = lease.check()
+                {
+                    return ClipboardRestore::Failed(e.to_string());
+                }
+                write_back(pasteboard, adapter, handshake, &p.items, &lease).await
+            }
             Err(e) => ClipboardRestore::Failed(e.to_string()),
         }
     }
@@ -1468,10 +1711,11 @@ impl Tunnel {
     /// 用来启动 WDA 时，runner 自己合成测试配置，不需要主机持有 XCTest 会话（见 `docs/dev/wda-dependency-research.md`）。
     /// `env` 是这个进程的环境变量（WDA 的 `USE_IP` 就靠它）
     pub async fn launch_in_background(&mut self, bundle_id: &str, env: &[(&str, &str)]) -> Result<u64> {
+        self.check_lease()?;
         use idevice::dvt::{
             errors::DvtError, process_control::ProcessControlClient, remote_server::RemoteServerClient,
         };
-        limit(ictl_l10n::text!("后台启动 App", "launch an app in the background"), Duration::from_secs(60), async {
+        let r = limit(ictl_l10n::text!("后台启动 App", "launch an app in the background"), Duration::from_secs(60), async {
             let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
                 RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             let mut pc = ProcessControlClient::new(&mut dvt).await?;
@@ -1487,15 +1731,18 @@ impl Tunnel {
                 Err(e) => Err(e.into()),
             }
         })
-        .await
+        .await;
+        self.check_lease()?;
+        r
     }
 
     /// When each running process started, as the phone says (DVT deviceinfo `runningProcesses`, `startDate`): by
     /// pid, as a text that is the same for the same process and differs for another one with that pid later (after
     /// the phone restarted, say). A process whose start isn't given is left out
     pub async fn process_starts(&mut self) -> Result<std::collections::HashMap<u64, String>> {
+        self.check_lease()?;
         use idevice::dvt::remote_server::RemoteServerClient;
-        limit(ictl_l10n::text!("读进程启动时间", "read when processes started"), Duration::from_secs(20), async {
+        let r = limit(ictl_l10n::text!("读进程启动时间", "read when processes started"), Duration::from_secs(20), async {
             let mut dvt: RemoteServerClient<Box<dyn idevice::ReadWrite>> =
                 RemoteServerClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             let mut ch = dvt.make_channel("com.apple.instruments.server.services.deviceinfo").await?;
@@ -1503,13 +1750,16 @@ impl Tunnel {
             let reply = ch.read_message().await?;
             Ok(process_starts_of(reply.data.as_ref()))
         })
-        .await
+        .await;
+        self.check_lease()?;
+        r
     }
 
     /// Launches an app in front (a running one comes to the front without restarting), with `url` for it to open;
     /// returns its process. SpringBoard refuses while the phone is locked. Reuses the kept `AppServiceClient`
     /// connection (cancel-safe via `take()`, retrying once on a fresh connection only for transport failures).
     pub async fn launch_foreground(&mut self, bundle_id: &str, url: Option<&str>) -> Result<u64> {
+        self.check_lease()?;
         limit(ictl_l10n::text!("启动 App", "launch the app"), Duration::from_secs(30), async {
             if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
                 match h
@@ -1518,14 +1768,17 @@ impl Tunnel {
                     .await
                 {
                     Ok(resp) => {
+                        self.check_lease()?;
                         self.app_service = Some(kept::Held::new(h.client));
                         return Ok(u64::from(resp.pid));
                     }
                     Err(e) if is_app_service_device_error(&e) => {
+                        self.check_lease()?;
                         self.app_service = Some(kept::Held::new(h.client));
                         return Err(e.into());
                     }
                     Err(e) if is_app_service_transport_error(&e) => {
+                        self.check_lease()?;
                         tracing::debug!("appservice launch on kept connection failed, reconnecting: {e}");
                     }
                     Err(e) => return Err(e.into()),
@@ -1534,10 +1787,12 @@ impl Tunnel {
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             match c.launch_application_with_payload_url(bundle_id, &[], false, false, None, None, None, url).await {
                 Ok(resp) => {
+                    self.check_lease()?;
                     self.app_service = Some(kept::Held::new(c));
                     Ok(u64::from(resp.pid))
                 }
                 Err(e) if is_app_service_device_error(&e) => {
+                    self.check_lease()?;
                     self.app_service = Some(kept::Held::new(c));
                     Err(e.into())
                 }
@@ -1549,18 +1804,22 @@ impl Tunnel {
 
     /// Sends `pid` a signal (9 ends it) through CoreDevice AppService, reusing the kept connection.
     pub async fn signal(&mut self, pid: u64, signal: u32) -> Result<()> {
+        self.check_lease()?;
         limit(ictl_l10n::text!("结束进程", "end a process"), Duration::from_secs(20), async {
             if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
                 match h.client.send_signal(pid as u32, signal).await {
                     Ok(_) => {
+                        self.check_lease()?;
                         self.app_service = Some(kept::Held::new(h.client));
                         return Ok(());
                     }
                     Err(e) if is_app_service_device_error(&e) => {
+                        self.check_lease()?;
                         self.app_service = Some(kept::Held::new(h.client));
                         return Err(e.into());
                     }
                     Err(e) if is_app_service_transport_error(&e) => {
+                        self.check_lease()?;
                         tracing::debug!("appservice signal on kept connection failed, reconnecting: {e}");
                     }
                     Err(e) => return Err(e.into()),
@@ -1569,10 +1828,12 @@ impl Tunnel {
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             match c.send_signal(pid as u32, signal).await {
                 Ok(_) => {
+                    self.check_lease()?;
                     self.app_service = Some(kept::Held::new(c));
                     Ok(())
                 }
                 Err(e) if is_app_service_device_error(&e) => {
+                    self.check_lease()?;
                     self.app_service = Some(kept::Held::new(c));
                     Err(e.into())
                 }
@@ -1585,10 +1846,12 @@ impl Tunnel {
     /// 手机上正在运行的进程：（进程号，可执行文件路径）。复用 `AppServiceClient` 长连接（断线自动重连一次），
     /// 顺带刷新缓存的 SpringBoard 进程号
     pub async fn processes(&mut self) -> Result<Vec<(u64, String)>> {
+        self.check_lease()?;
         let out = limit(ictl_l10n::text!("列出进程", "list processes"), Duration::from_secs(20), async {
             if let Some(mut h) = self.app_service.take().filter(kept::Held::fresh) {
                 match h.client.list_processes().await {
                     Ok(procs) => {
+                        self.check_lease()?;
                         self.app_service = Some(kept::Held::new(h.client));
                         return Ok(procs
                             .into_iter()
@@ -1596,12 +1859,14 @@ impl Tunnel {
                             .collect::<Vec<_>>());
                     }
                     Err(e) => {
+                        self.check_lease()?;
                         tracing::debug!("appservice list_processes on kept connection failed, reconnecting: {e}");
                     }
                 }
             }
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
             let procs = c.list_processes().await?;
+            self.check_lease()?;
             self.app_service = Some(kept::Held::new(c));
             Ok(procs
                 .into_iter()
@@ -1609,6 +1874,7 @@ impl Tunnel {
                 .collect::<Vec<_>>())
         })
         .await?;
+        self.check_lease()?;
         self.ax_cache.observe_processes(&out, std::time::Instant::now());
         Ok(out)
     }
@@ -1616,8 +1882,18 @@ impl Tunnel {
     /// 关掉隧道：先停 HID 的屏幕媒体流与无障碍会话，再在时限内关闭隧道适配器（超时直接丢弃句柄，
     /// 避免 Wi-Fi 静默掉线且内核发送缓冲写满时卡死持锁调用方）
     pub async fn close(mut self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(delay) = self.test_close_delay.take() {
+            tokio::time::sleep(delay).await;
+        }
         let stopped = self.close_hid().await;
         self.close_ax().await;
+        if self.shared_lease {
+            // Release only this lease: dropping our adapter clone. The
+            // driver ends when the last holder's clone drops; sending Die
+            // here would kill tunnels other leases are still using.
+            return stopped;
+        }
         if !close_adapter_bounded(self.adapter.close(), ADAPTER_CLOSE_TIMEOUT).await {
             tracing::warn!(
                 "tunnel adapter close timed out after {}s; dropping handle",
@@ -2081,6 +2357,228 @@ mod tests {
         let unexpected = IdeviceError::UnexpectedResponse("bad".into());
         assert!(!is_app_service_device_error(&unexpected));
         assert!(!is_app_service_transport_error(&unexpected));
+    }
+
+    #[tokio::test]
+    async fn shared_lease_close_releases_only_own_lease() {
+        // Preparing releasing its lease must not Die the adapter a
+        // request-side lease is still using.
+        let (mut t, _peer) = Tunnel::for_test_duplex();
+        let other_holder = t.adapter.clone();
+        t.shared_lease = true;
+        t.close().await;
+        assert!(!other_holder.is_closed(), "shared close must not kill other holders");
+        drop(other_holder);
+    }
+
+
+
+    // ---- lease revoke gate (fix for fault_revoked_completed_lease_*) ----
+    #[tokio::test]
+    async fn revoked_completed_lease_cannot_open_service() {
+        use tokio::io::AsyncReadExt;
+        let (mut t, mut peer) = Tunnel::for_test_duplex();
+        t.shared_lease = true;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        t.lease = Some(ticket.clone());
+        let conn = t.connector();
+        ticket.revoke_for_test();
+        // New service open through a detached connector clone is refused
+        // before any tunnel bytes reach the peer.
+        assert!(conn.connect(62078).await.is_err(), "revoked lease must not open service");
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), peer.read(&mut buf)).await.is_err(),
+            "no tunnel bytes may be written after revoke"
+        );
+        // Kept/new screenshot service submission is refused too.
+        assert!(t.screenshot_png().await.is_err());
+        assert!(t.hid(ScreenSize { width: 393.0, height: 852.0 }, 0).await.is_err());
+        t.close().await;
+    }
+
+    #[tokio::test]
+    async fn same_epoch_b_unaffected_by_a_close_then_revoked() {
+        use tokio::io::AsyncReadExt;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        let (mut a, _peer_a) = Tunnel::for_test_duplex();
+        a.shared_lease = true;
+        a.lease = Some(ticket.clone());
+        let (mut b, mut peer_b) = Tunnel::for_test_duplex();
+        b.shared_lease = true;
+        b.lease = Some(ticket.clone());
+        // A releases its lease: B (same epoch) still opens services.
+        a.close().await;
+        let conn = b.connector();
+        let attempt = tokio::spawn(async move { conn.connect(62078).await });
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer_b.read(&mut buf))
+            .await.expect("peer read timed out").unwrap();
+        assert!(n > 0, "B must still reach the peer after A closes");
+        attempt.abort();
+        // Revoke then gates B as well.
+        ticket.revoke_for_test();
+        assert!(b.connector().connect(62078).await.is_err());
+        b.close().await;
+    }
+
+    #[tokio::test]
+    async fn revoked_lease_cannot_submit_hid_input() {
+        use tokio::io::AsyncReadExt;
+        let (mut h, mut touch_peer, _indigo_peer) =
+            HidSession::for_test(ScreenSize { width: 393.0, height: 852.0 }, 1).await;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        h.lease = Some(ticket.clone());
+        // Drain handshake bytes from session setup before revoking.
+        let mut drain = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(100), touch_peer.read(&mut drain)).await.is_ok() {}
+        ticket.revoke_for_test();
+        assert!(h.tap(10.0, 10.0).await.is_err(), "revoked lease must not submit input");
+        assert!(h.type_ascii("a").await.is_err());
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), touch_peer.read(&mut buf)).await.is_err(),
+            "no HID bytes may be written after revoke"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_release_order_last_drop_ends_driver_and_fds() {
+        use tokio::io::AsyncReadExt;
+        fn fd_count() -> usize { std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0) }
+        let before = fd_count();
+        let (ours, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let ip = |n: u16| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0xfd00,0,0,0,0,0,0,n));
+        let (mut t, _duplex_peer) = Tunnel::for_test_duplex();
+        drop(_duplex_peer);
+        t.adapter = idevice::tcp::adapter::Adapter::new(Box::new(ours), ip(1), ip(2)).to_async_handle();
+        t.shared_lease = true;
+        let holder_b = t.adapter.clone();
+        let watcher = t.adapter.clone();
+        t.close().await;
+        assert!(!watcher.is_closed(), "A release killed B");
+        let mut buf = [0u8; 16];
+        assert!(tokio::time::timeout(Duration::from_millis(300), peer.read(&mut buf)).await.is_err(),
+            "peer EOF before last release");
+        drop(holder_b);
+        drop(watcher);
+        let n = tokio::time::timeout(Duration::from_secs(3), peer.read(&mut buf))
+            .await.expect("no EOF after last release").unwrap();
+        assert_eq!(n, 0, "expected EOF after last release");
+        drop(peer);
+        let mut ok = false;
+        for _ in 0..50 {
+            if fd_count() <= before { ok = true; break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ok, "fds {} > before {}", fd_count(), before);
+    }
+
+
+    #[tokio::test]
+    async fn adapter_cancel_and_close_do_not_kill_other_valid_lease() {
+        use tokio::io::AsyncReadExt;
+        // A and B share one real adapter (same jktcp driver / duplex peer).
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        let (mut a, mut peer) = Tunnel::for_test_duplex();
+        a.shared_lease = true;
+        a.lease = Some(ticket.clone());
+        let (mut b, _peer_b) = Tunnel::for_test_duplex();
+        b.adapter = a.adapter.clone();
+        b.shared_lease = true;
+        b.lease = Some(ticket.clone());
+        // Cancel A's in-flight service open, then close A (shared release).
+        let conn_a = a.connector();
+        let attempt_a = tokio::spawn(async move { conn_a.connect(62078).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        attempt_a.abort();
+        let _ = attempt_a.await;
+        a.close().await;
+        assert!(!b.is_closed(), "A cancel/close must not kill shared adapter");
+        // Drain any bytes from A's attempt, then B (still valid) opens.
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(100), peer.read(&mut buf)).await.is_ok() {}
+        let conn_b = b.connector();
+        let attempt_b = tokio::spawn(async move { conn_b.connect(62078).await });
+        let n = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf))
+            .await.expect("B peer read timed out").unwrap();
+        assert!(n > 0, "valid B must still open service after A cancel/close");
+        attempt_b.abort();
+        // Revoke gates B's next open; dropping the last holder ends driver.
+        ticket.revoke_for_test();
+        assert!(b.connector().connect(62078).await.is_err());
+        b.close().await;
+        drop(_peer_b);
+        // Drain then EOF: last adapter clone gone, driver recycled once.
+        let mut eof = false;
+        for _ in 0..30 {
+            match tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf)).await {
+                Ok(Ok(0)) => { eof = true; break; }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(eof, "driver must end after last lease holder drops");
+    }
+
+
+    // ---- inflight revoke negative controls (desired behaviour) ----
+    #[tokio::test]
+    async fn inflight_screenshot_late_ok_after_revoke_is_not_published() {
+        let (mut t, _peer) = Tunnel::for_test_duplex();
+        t.shared_lease = true;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        t.lease = Some(ticket.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        t.seed_png_for_test(rx, std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), Duration::ZERO);
+        let (r, ()) = tokio::join!(t.screenshot_png(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ticket.revoke_for_test();
+            let _ = tx.send(Ok(vec![1u8, 2, 3]));
+        });
+        assert!(r.is_err(), "late screenshot Ok after revoke must not publish as new frame: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn inflight_processes_kept_failure_after_revoke_does_not_retry_new_service() {
+        use tokio::io::AsyncReadExt;
+        let (mut t, mut adapter_peer) = Tunnel::for_test_duplex();
+        t.shared_lease = true;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        t.lease = Some(ticket.clone());
+        t.handshake.services.insert(
+            "com.apple.coredevice.appservice".into(),
+            idevice::rsd::RsdService { entitlement: String::new(), port: 49199, uses_remote_xpc: true, features: None, service_version: None },
+        );
+        let (svc_io, mut svc_peer) = tokio::io::duplex(65536);
+        let client = AppServiceClient::new(Box::new(svc_io) as Box<dyn idevice::ReadWrite>).await.unwrap();
+        t.app_service = Some(kept::Held::new(client));
+        // drain handshake bytes
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(50), svc_peer.read(&mut buf)).await.is_ok() {}
+        let (r, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(t.processes(), async {
+                // request issued on kept connection
+                let mut b = [0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(2), svc_peer.read(&mut b)).await.expect("kept request").unwrap();
+                assert!(n > 0);
+                ticket.revoke_for_test();
+                drop(svc_peer); // kept transport fails after revoke
+            })
+        }).await.expect("processes must finish");
+        assert!(r.is_err(), "{r:?}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), adapter_peer.read(&mut buf)).await.is_err(),
+            "retry after revoke opened a new service (adapter bytes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn unshared_close_still_dies_adapter() {
+        let (t, _peer) = Tunnel::for_test_duplex();
+        let watcher = t.adapter.clone();
+        t.close().await;
+        assert!(watcher.is_closed(), "sole-owner close keeps Die semantics");
     }
 
     #[tokio::test]

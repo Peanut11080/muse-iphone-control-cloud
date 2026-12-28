@@ -16,6 +16,29 @@ impl<T: Transport> WdaClient<T> {
         self.quick_gesture(&tap_steps(x, y, TAP_PRESS_MS), IdleSettings::NO_COOL_OFF).await
     }
 
+    /// As for tap/multi_tap, but a caller-supplied permission is checked after
+    /// all WDA session/settings preparation and on invalid-session retry.
+    pub async fn tap_checked<C: FnMut() -> bool + Send>(&mut self, x: f64, y: f64, count: u32, deadline: Option<Instant>, allow: C) -> Result<()> {
+        let steps = if count > 1 { multi_tap_steps(x, y, count, TAP_PRESS_MS, MULTI_TAP_GAP_MS) }
+            else { tap_steps(x, y, TAP_PRESS_MS) };
+        let prepare = async {
+            self.baseline().await.map_err(WdaError::before_input)?;
+            self.set_idle_settings(IdleSettings::NO_COOL_OFF).await.map_err(WdaError::before_input)
+        };
+        match deadline {
+            Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), prepare).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    self.forget_session();
+                    return Err(super::session::presend_budget_error());
+                }
+            },
+            None => prepare.await?,
+        }
+        self.idle_mode = IdleMode::DeferredRestore;
+        self.in_session_checked("POST", "/actions", Some(actions_body(&steps)), DEFAULT_TIMEOUT, deadline, allow).await.map(drop)
+    }
+
     /// 依次点几个点，一个手势（[`tap_sequence_body`]）：同一个键盘、键盘上连按时用。分开点每下都要等界面空闲，
     /// 数字键盘上点 7 个键约 3.6 秒，一个手势约 1.9 秒。点的过程中界面变了（跳了页面）后面的点也照样点下去，
     /// 所以只给点的时候布局不变的一串点用

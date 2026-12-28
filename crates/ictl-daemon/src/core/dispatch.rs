@@ -690,7 +690,19 @@ impl Daemon {
         );
         let mut gone_inflight = if read_only_cancellable { ctx.gone.take() } else { None };
         let mut caller_cancelled = false;
+        let admission_mux = g.conn.device().filter(|d| d.link() == ictl_device::Link::Usb)
+            .map(|_| self.mux_generation());
         let mut may_continue = |req: &Request| {
+            // A coordinate tap may have waited in WDA session setup or HID
+            // recovery after admission. Do not submit it to a retired route.
+            if matches!(req, Request::Tap { .. })
+                && (self.gate.generation() != received_gen
+                    || admission_mux.is_some_and(|generation| generation != self.mux_generation())
+                    || self.gate.check_open().is_err()
+                    || ctx.expect_endpoint.as_deref().is_some_and(|id| id != self.endpoint_id()))
+            {
+                return false;
+            }
             if caller_cancelled {
                 return false;
             }
@@ -790,7 +802,7 @@ impl Daemon {
         req: Request,
         view: Option<&str>,
         watched: bool,
-        may_continue: &mut dyn FnMut(&Request) -> bool,
+        may_continue: &mut (dyn FnMut(&Request) -> bool + Send),
     ) -> Response {
         // what the text reports, for clients that act on it (Response::Text.outcome)
         let mut outcome = crate::protocol::Outcome::default();
@@ -826,7 +838,7 @@ impl Daemon {
                     text
                 })
             }
-            Request::Tap { x, y, count } => self.tap(g, x, y, count, view).await,
+            Request::Tap { x, y, count } => self.tap_checked(g, x, y, count, view, || may_continue(&req)).await,
             Request::TapSequence { points } => self.tap_sequence(g, &points).await,
             Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
                 let target = crate::tools::TapTarget {

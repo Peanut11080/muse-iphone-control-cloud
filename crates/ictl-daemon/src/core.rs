@@ -1325,6 +1325,8 @@ impl Daemon {
 
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
+        // No in-flight session build may publish into the next session.
+        ictl_device::rp::revoke_session_leases();
         if let Some(h) = g.session.starting.take() {
             close_starting(h, false).await;
         }
@@ -1600,3 +1602,6 @@ impl Daemon {
         }
     }
 }
+
+#[cfg(test)]
+mod stress_acceptance;

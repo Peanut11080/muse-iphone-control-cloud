@@ -119,6 +119,196 @@ async fn tap_stage<T>(
         },
     }
 }
+
+/// Pure-diagnostic orientation-check logging (no behaviour change):
+/// one unified exit line per check plus PNG capture start/end/cancel,
+/// so a NotSent can be attributed to the exact guard sub-condition
+/// instead of inferred from error text and timing. Records only
+/// booleans, dimensions, ages and generation/display match flags —
+/// never frame data or private content. No added waits, locks or
+/// retries; direction criteria and send behaviour are unchanged.
+static ORIENTATION_DIAG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Evidence snapshot for one orientation exit, captured before the
+/// production filter discards it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OrientationEvidenceDiag {
+    pub present: bool,
+    pub age_ms: i64,
+    pub rotation_deg: i64,
+    pub generation_match: bool,
+    pub display_id_present: bool,
+    pub display_id_match: bool,
+    pub display_deg: i64,
+    pub session_rebuilt: bool,
+}
+
+/// Primary guard sub-condition, in the order the production filter
+/// would reject. All booleans are also logged, so overlapping
+/// conditions stay distinguishable.
+pub(crate) fn orientation_exit_reason(
+    w: u32,
+    h: u32,
+    ev: &OrientationEvidenceDiag,
+) -> &'static str {
+    if w == 0 || h == 0 || w == h {
+        return "invalid_size";
+    }
+    if !ev.present {
+        return "evidence_missing";
+    }
+    if !ev.generation_match {
+        return "generation_mismatch";
+    }
+    if !ev.display_id_present {
+        return "display_id_missing";
+    }
+    if !ev.display_id_match {
+        return "display_id_mismatch";
+    }
+    if ev.age_ms > HID_ROTATION_MAX_AGE.as_millis() as i64 {
+        return "evidence_expired";
+    }
+    if ev.session_rebuilt {
+        return "session_rebuilt";
+    }
+    if ev.display_deg < 0 {
+        return "display_deg_missing";
+    }
+    if ev.display_deg != ev.rotation_deg {
+        return "display_deg_mismatch";
+    }
+    let landscape = ev.rotation_deg == 90 || ev.rotation_deg == 270;
+    if landscape != (w > h) {
+        return "class_mismatch";
+    }
+    "ok"
+}
+
+pub(crate) struct OrientationDiag {
+    id: u64,
+    started: Instant,
+    generation_before: u64,
+    logged: bool,
+    #[cfg(test)]
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl OrientationDiag {
+    fn start(generation_before: u64, already_probed: bool, remaining_ms: i64) -> Self {
+        let d = Self {
+            id: ORIENTATION_DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started: Instant::now(),
+            generation_before,
+            logged: false,
+            #[cfg(test)]
+            sink: None,
+        };
+        d.emit(&format!(
+            "align event=orientation_diag_start diag_id={} generation_before={} already_probed={} remaining_budget_ms={}",
+            d.id, generation_before, already_probed, remaining_ms
+        ));
+        d
+    }
+    #[cfg(test)]
+    fn start_collecting(generation_before: u64, sink: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        let mut d = Self::start(generation_before, false, -1);
+        d.sink = Some(sink);
+        d
+    }
+    fn emit(&self, line: &str) {
+        #[cfg(test)]
+        if let Some(sink) = &self.sink {
+            sink.lock().unwrap().push(line.to_string());
+            return;
+        }
+        tracing::info!("{line}");
+    }
+    fn exit(&mut self, source: &str, reason: &str, generation: u64, extra: &str) {
+        self.logged = true;
+        self.emit(&format!(
+            "align event=orientation_diag_exit diag_id={} source={} reason={} elapsed_ms={} generation_before={} generation={} {}",
+            self.id, source, reason, self.started.elapsed().as_millis(), self.generation_before, generation, extra
+        ));
+    }
+}
+
+impl Drop for OrientationDiag {
+    fn drop(&mut self) {
+        if !self.logged {
+            self.emit(&format!(
+                "align event=orientation_diag_exit diag_id={} source=none reason=cancelled elapsed_ms={} generation_before={} generation=-1",
+                self.id, self.started.elapsed().as_millis(), self.generation_before
+            ));
+        }
+    }
+}
+
+/// PNG capture guard: start line before the fetch await, end line
+/// with outcome ok/err, cancel line from Drop when an outer deadline
+/// abandons the future. `image_obtained` says whether PNG bytes were
+/// actually received.
+pub(crate) struct PngDiag {
+    id: u64,
+    started: Instant,
+    budget_ms: u128,
+    generation: u64,
+    finished: bool,
+    #[cfg(test)]
+    sink: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl PngDiag {
+    fn start(budget: Duration, generation: u64) -> Self {
+        let d = Self {
+            id: ORIENTATION_DIAG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started: Instant::now(),
+            budget_ms: budget.as_millis(),
+            generation,
+            finished: false,
+            #[cfg(test)]
+            sink: None,
+        };
+        d.emit(&format!(
+            "align event=png_capture_start diag_id={} budget_ms={} generation={}",
+            d.id, d.budget_ms, generation
+        ));
+        d
+    }
+    #[cfg(test)]
+    fn start_collecting(budget: Duration, generation: u64, sink: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        let mut d = Self::start(budget, generation);
+        d.sink = Some(sink);
+        d
+    }
+    fn emit(&self, line: &str) {
+        #[cfg(test)]
+        if let Some(sink) = &self.sink {
+            sink.lock().unwrap().push(line.to_string());
+            return;
+        }
+        tracing::info!("{line}");
+    }
+    fn finish(mut self, outcome: &str, image_obtained: bool, bytes: usize) {
+        self.finished = true;
+        self.emit(&format!(
+            "align event=png_capture_end diag_id={} outcome={} image_obtained={} bytes={} elapsed_ms={} budget_ms={} generation={}",
+            self.id, outcome, image_obtained, bytes, self.started.elapsed().as_millis(), self.budget_ms, self.generation
+        ));
+    }
+}
+
+impl Drop for PngDiag {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.emit(&format!(
+                "align event=png_capture_end diag_id={} outcome=cancel image_obtained=false bytes=0 elapsed_ms={} budget_ms={} generation={}",
+                self.id, self.started.elapsed().as_millis(), self.budget_ms, self.generation
+            ));
+        }
+    }
+}
+
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -146,6 +336,41 @@ const SESSION_EVIDENCE_TTL: Duration = Duration::from_secs(20);
 /// generation. Pure, so the stale-flag case is unit-testable.
 fn session_confirmed_live(hid_open: bool, hid: &crate::core::HidState, now: Instant) -> bool {
     hid_open && hid.confirmed_live(now, SESSION_EVIDENCE_TTL)
+}
+
+/// The evidence a verified HID rotation was determined under: the HID
+/// session generation, the published display view (id + rotation), and
+/// the confirmed-rotation record at that moment. Opening the session
+/// (`hid_by`) can rebuild it (generation bump via teardown) or refresh
+/// the active display (view cleared/replaced) after verification and
+/// before the send; a rotation verified under evidence that has since
+/// changed must not be sent. Re-checked immediately before the send
+/// closure runs, under the same pre-send deadline (no re-timing, no
+/// re-probe, no re-tap: mismatch is `Delivery::NotSent`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct OrientationEvidence {
+    rotation: Rotation,
+    generation: u64,
+    display: Option<(String, u16)>,
+    confirmed: Option<(Rotation, u64, Option<String>)>,
+}
+
+impl OrientationEvidence {
+    fn capture(g: &Inner, rotation: Rotation) -> Self {
+        Self {
+            rotation,
+            generation: g.session.hid.generation,
+            display: g.dev.display.as_ref().map(|v| (v.id.clone(), v.rotation)),
+            confirmed: g
+                .dev
+                .confirmed_rotation()
+                .map(|c| (c.rotation, c.generation, c.display_id.clone())),
+        }
+    }
+
+    fn still_valid(&self, g: &Inner) -> bool {
+        *self == Self::capture(g, self.rotation)
+    }
 }
 
 /// Outcome of racing the read-only probe against the one shared
@@ -530,9 +755,15 @@ impl Daemon {
         deadline: Option<Instant>,
         already_probed: bool,
     ) -> crate::error::Result<Rotation> {
+        let mut diag = OrientationDiag::start(
+            g.session.hid.generation,
+            already_probed,
+            tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64),
+        );
         match self.route(g) {
             Route::Wda { then: After::Native | After::Hid, .. } | Route::Native | Route::Hid => {}
             Route::Wda { then: After::None, .. } | Route::Unavailable => {
+                diag.exit("route", "route_unavailable", g.session.hid.generation, "");
                 return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
             }
         }
@@ -540,12 +771,20 @@ impl Daemon {
         tracing::info!("align event=orientation_check_start already_probed={already_probed}");
         // SpringBoard 直接给出四个方向（lockdown 服务，不用截图，走 120 秒热连接约 7 ms）。
         // 本请求已探过且无答案时不再重探，sample_display 同样会重探，一并跳过。
-        if !already_probed
-            && let Some(r) = tap_stage(deadline, async { Ok(self.native_rotation(g).await) }).await?
-        {
-            self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
-            tracing::info!("align event=orientation_check_end source=springboard elapsed_ms={}", t_check.elapsed().as_millis());
-            return Ok(r);
+        if !already_probed {
+            match tap_stage(deadline, async { Ok(self.native_rotation(g).await) }).await {
+                Ok(Some(r)) => {
+                    self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
+                    tracing::info!("align event=orientation_check_end source=springboard elapsed_ms={}", t_check.elapsed().as_millis());
+                    diag.exit("springboard", "ok", g.session.hid.generation, &format!("rotation_deg={}", r.degrees()));
+                    return Ok(r);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    diag.exit("springboard", "probe_error", g.session.hid.generation, "");
+                    return Err(e);
+                }
+            }
         }
         // Fresh-frame reuse: the three measured orientation-check
         // failures (iso-20f r9/r13/r15) waited only to confirm
@@ -560,7 +799,9 @@ impl Daemon {
         // display-view change, or a class mismatch all fall through
         // to the PNG check below. This only skips the orientation
         // picture; operations needing a new screen still capture.
-        if let Some(cache) = g.session.hid.latest_frame.as_ref()
+        if g.session.tunnel.as_ref().is_some_and(|t| !t.is_closed())
+            && g.conn.device().is_some_and(|d| !self.recovery.fault_open(&d.udid))
+            && let Some(cache) = g.session.hid.latest_frame.as_ref()
             && let Some(frame) = cache.preview()
             && frame.generation == cache.generation()
             && frame.age_ms() <= 2000
@@ -573,12 +814,14 @@ impl Daemon {
             let display_deg = g.dev.display.as_ref().map(|v| v.rotation);
             if let Some(rot) = orientation_from_fresh_frame(w, h, confirmed, g.session.hid.generation, display_deg) {
                 tracing::info!("align event=orientation_check_end source=latest_frame elapsed_ms={} frame={w}x{h} seq={} age_ms={}", t_check.elapsed().as_millis(), frame.seq, frame.age_ms());
+                diag.exit("latest_frame", "ok", g.session.hid.generation, &format!("shot={w}x{h} frame_age_ms={} rotation_deg={}", frame.age_ms(), rot.degrees()));
                 return Ok(rot);
             }
         }
         // A screenshot that has to rebuild the session confirms the
         // new session's dimensions only; a direction cached from the
         // old session must not be reused across that rebuild.
+        let before_generation = g.session.hid.generation;
         let session_rebuilt = g.session.tunnel.as_ref().is_none_or(Tunnel::is_closed)
             || g.conn.device().is_some_and(|d| self.recovery.fault_open(&d.udid));
         // The orientation screenshot draws from the tap's remaining
@@ -588,6 +831,7 @@ impl Daemon {
             None => Instant::now() + SCREENSHOT_DEADLINE,
         };
         if tap_remaining(deadline).is_some_and(|left| left.is_zero()) {
+            diag.exit("screenshot", "budget_exhausted_before_png", g.session.hid.generation, "png_started=false image_obtained=false");
             return Err(tap_budget_error());
         }
         // Bounded as a whole, including the screenshot path's own
@@ -596,19 +840,77 @@ impl Daemon {
         // pushing one tap to 14s). Cancelling that cleanup is safe:
         // the tunnel is take()n before closing and the HID marker
         // stays for orphan recovery.
-        let png = tap_stage(deadline, async { self.hid_screenshot_by(g, shot_deadline).await }).await.map_err(|e| {
-            ictl_l10n::trf!(
-                "核对 HID 方向失败，没有发送触摸：{e}",
-                "Checking the HID orientation failed, no touch sent: {e}"
-            )
-        })?;
-        let (w, h) = imaging::png_size(&png)
-            .ok_or(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent"))?;
-        let known = g.dev.last_rotation().map(|(at, r)| (at.elapsed(), r));
+        let png_started = Instant::now();
+        let png = match tap_stage(deadline, async { self.hid_screenshot_by(g, shot_deadline).await }).await {
+            Ok(png) => png,
+            Err(e) => {
+                diag.exit("screenshot", "png_error", g.session.hid.generation, &format!(
+                    "png_started=true image_obtained=false png_elapsed_ms={} remaining_budget_ms={}",
+                    png_started.elapsed().as_millis(),
+                    tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64)
+                ));
+                return Err(ictl_l10n::trf!(
+                    "核对 HID 方向失败，没有发送触摸：{e}",
+                    "Checking the HID orientation failed, no touch sent: {e}"
+                ).into());
+            }
+        };
+        let png_elapsed_ms = png_started.elapsed().as_millis();
+        let Some((w, h)) = imaging::png_size(&png) else {
+            diag.exit("screenshot", "png_size_unreadable", g.session.hid.generation, &format!(
+                "png_started=true image_obtained=true png_bytes={} png_elapsed_ms={png_elapsed_ms}", png.len()
+            ));
+            return Err(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent").into());
+        };
+        let session_rebuilt = session_rebuilt || before_generation != g.session.hid.generation;
+        // Diagnostic snapshot before the production filter discards it.
+        let ev = match g.dev.confirmed_rotation() {
+            Some(c) => OrientationEvidenceDiag {
+                present: true,
+                age_ms: c.at.elapsed().as_millis() as i64,
+                rotation_deg: c.rotation.degrees() as i64,
+                generation_match: c.generation == g.session.hid.generation,
+                display_id_present: c.display_id.is_some(),
+                display_id_match: c.display_id.is_some()
+                    && c.display_id.as_deref() == g.dev.display.as_ref().map(|v| v.id.as_str()),
+                display_deg: g.dev.display.as_ref().map_or(-1, |v| v.rotation as i64),
+                session_rebuilt,
+            },
+            None => OrientationEvidenceDiag {
+                present: false,
+                age_ms: -1,
+                rotation_deg: -1,
+                generation_match: false,
+                display_id_present: false,
+                display_id_match: false,
+                display_deg: g.dev.display.as_ref().map_or(-1, |v| v.rotation as i64),
+                session_rebuilt,
+            },
+        };
+        let known = g.dev.confirmed_rotation().filter(|c| {
+            c.generation == g.session.hid.generation
+                && c.display_id.is_some()
+                && c.display_id.as_deref() == g.dev.display.as_ref().map(|v| v.id.as_str())
+        }).map(|c| (c.at.elapsed(), c.rotation));
         let display_deg = g.dev.display.as_ref().map(|v| v.rotation);
-        let rot = orientation_from_shot(w, h, known, display_deg, session_rebuilt)?;
-        tracing::info!("align event=orientation_check_end source=screenshot elapsed_ms={} shot={w}x{h} session_rebuilt={session_rebuilt}", t_check.elapsed().as_millis());
-        Ok(rot)
+        let reason = orientation_exit_reason(w, h, &ev);
+        let extra = format!(
+            "png_started=true image_obtained=true png_bytes={} png_elapsed_ms={png_elapsed_ms} shot={w}x{h} evidence_present={} evidence_age_ms={} evidence_rotation_deg={} generation_match={} display_id_present={} display_id_match={} display_deg={} session_rebuilt={session_rebuilt} remaining_budget_ms={}",
+            png.len(), ev.present, ev.age_ms, ev.rotation_deg, ev.generation_match,
+            ev.display_id_present, ev.display_id_match, ev.display_deg,
+            tap_remaining(deadline).map_or(-1, |d| d.as_millis() as i64)
+        );
+        match orientation_from_shot(w, h, known, display_deg, session_rebuilt) {
+            Ok(rot) => {
+                tracing::info!("align event=orientation_check_end source=screenshot elapsed_ms={} shot={w}x{h} session_rebuilt={session_rebuilt}", t_check.elapsed().as_millis());
+                diag.exit("screenshot", "ok", g.session.hid.generation, &extra);
+                Ok(rot)
+            }
+            Err(e) => {
+                diag.exit("screenshot", reason, g.session.hid.generation, &extra);
+                Err(e.into())
+            }
+        }
     }
 
     /// A screenshot as PNG for comparing pictures: through WDA, or natively through the tunnel; otherwise WDA's
@@ -821,31 +1123,57 @@ impl Daemon {
         // other waiter: bounding it by the remaining deadline cannot
         // cancel another request's shared recovery (a waiter only ever
         // times out its own wait, see SessionRecovery::wait_outcome).
+        let generation_before = g.session.hid.generation;
         let t = match tokio::time::timeout(screenshot_remaining(deadline), self.ensure_tunnel(g, device)).await {
             Ok(r) => r?,
             Err(_) => {
+                tracing::info!("align event=png_capture_end outcome=recovery_timeout image_obtained=false bytes=0 budget_ms={} generation={}", png_attempt_budget(deadline).as_millis(), generation_before);
                 return Err(ictl_l10n::tr!("截图总预算内会话恢复未完成，已停止等待", "Session recovery did not finish within the screenshot deadline").into());
             }
         };
         let budget = png_attempt_budget(deadline);
         if budget.is_zero() {
+            tracing::info!("align event=png_capture_end outcome=not_started image_obtained=false bytes=0 elapsed_ms=0 budget_ms=0 generation={}", generation_before);
             return Err(ictl_l10n::tr!("截图已超过总预算，未抓图", "Screenshot deadline exceeded before capture").into());
         }
+        let png_diag = PngDiag::start(budget, generation_before);
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         // Timeout cancels the future; the kept connection was take()n before
         // awaiting inside screenshot_png, so no half-read stream is pooled
         // and any late result is discarded with the dropped future.
         match tokio::time::timeout(budget, Box::pin(t.screenshot_png())).await {
             Err(_) => {
-                self.drop_tunnel_by(g, deadline).await;
+                png_diag.finish("timeout", false, 0);
+                if budget < PNG_FETCH_TIMEOUT {
+                    // The caller deadline truncated this attempt below
+                    // the 9s unresponsive cap (idle-first tap: probe +
+                    // successful recovery spent 8285ms of 11s, leaving
+                    // ~2715ms, inside the normal 2.5-7.7s PNG range).
+                    // Expiry here is not evidence the session died, so
+                    // keep the tunnel/HID session and mark no fault
+                    // (the deadline error already skips fault marking
+                    // in `hid_screenshot_by`); dropping it forced a
+                    // redundant rebuild on the next request. Safe to
+                    // cancel: `screenshot_png` take()s its kept
+                    // connection before awaiting and only restores it
+                    // after a complete Ok, so no half-read stream is
+                    // pooled. A truly dead session is still dropped by
+                    // the next full-window check (9s PNG silence below,
+                    // an explicit capture error, probe/AX/HID failure).
+                    tracing::info!("align event=png_deadline_session_kept budget_ms={} cap_ms={}", budget.as_millis(), PNG_FETCH_TIMEOUT.as_millis());
+                } else {
+                    self.drop_tunnel_by(g, deadline).await;
+                }
                 Err(ictl_l10n::trf!("PNG 抓图 {}ms 无响应，已取消（截图总预算）", "PNG capture unresponsive for {}ms, cancelled (screenshot deadline)", budget.as_millis()).into())
             }
             Ok(r) => match r {
             Ok(p) => {
+                png_diag.finish("ok", true, p.len());
                 self.record_display_size(g).await;
                 Ok(p)
             }
             Err(e) => {
+                png_diag.finish("err", false, 0);
                 self.drop_tunnel_by(g, deadline).await;
                 Err(e.into())
             }
@@ -941,7 +1269,12 @@ impl Daemon {
                     // Cleanup gets a short grace only; the tunnel is
                     // take()n before closing, so abandoning the wait
                     // leaves no half-open session to reuse.
-                    let _ = tokio::time::timeout(Duration::from_secs(1), self.drop_tunnel(g)).await;
+                    tracing::info!("align event=rebuild_deadline_expired epoch={:?} remaining_budget_ms=0",
+                        guard.as_ref().map(|g| g.epoch()));
+                    let contact = g.session.tunnel.as_ref().and_then(Tunnel::hid_contact);
+                    if tokio::time::timeout(Duration::from_secs(1), self.drop_tunnel(g)).await.is_err() {
+                        crate::core::hid_closed(g, false, contact);
+                    }
                     Err(tap_budget_error())
                 }
             },
@@ -1073,6 +1406,20 @@ impl Daemon {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
+        self.hid_do_checked(g, deadline, || true, None, f).await
+    }
+
+    async fn hid_do_checked<F, C>(
+        &self, g: &mut Inner, deadline: Option<Instant>, mut allow: C,
+        evidence: Option<OrientationEvidence>, f: F,
+    ) -> crate::error::Result<()>
+    where
+        C: FnMut() -> bool,
+        F: for<'h> FnOnce(
+            &'h mut HidSession,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
         // Pre-send only: opening (incl. shared recovery) is bounded by
         // the tap deadline; the send below is not, so a sent-but-
         // unacknowledged command stays Delivery::Unknown, unretried.
@@ -1081,10 +1428,35 @@ impl Daemon {
         // session (its fresh open already did); if it reuses the
         // session, the ack is that generation's evidence.
         let send_generation = g.session.hid.generation;
-        let hid = self
-            .hid_by(g, deadline)
+        // The opened-session reference is dropped at once so the
+        // pre-send checks below can read `g` again; it is re-borrowed
+        // after them. No await intervenes, and the caller holds the
+        // device lock, so nothing can change between check and send.
+        self.hid_by(g, deadline)
             .await
             .map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
+        if tap_remaining(deadline).is_some_and(|left| left.is_zero()) {
+            return Err(tap_budget_error());
+        }
+        if !allow() {
+            return Err(Error::preflight(ictl_l10n::tr!("点按已取消，未发送", "Tap cancelled before submission")));
+        }
+        if let Some(evidence) = &evidence
+            && !evidence.still_valid(g)
+        {
+            tracing::info!(
+                "align event=orientation_evidence_stale generation={}->{} display_changed={}",
+                evidence.generation,
+                g.session.hid.generation,
+                evidence.display.as_ref().map(|(id, _)| id.as_str())
+                    != g.dev.display.as_ref().map(|v| v.id.as_str())
+            );
+            return Err(Error::preflight(ictl_l10n::tr!(
+                "方向核对后会话或画面已变化，没有发送触摸；重新确认方向后再试",
+                "The session or display changed after the orientation check, no touch sent; confirm the direction and retry"
+            )));
+        }
+        let hid = g.session.tunnel.as_mut().and_then(Tunnel::open_hid).expect("hid_by opened it");
         tracing::info!("align event=hid_send_start");
         let t_send = Instant::now();
         let r = f(hid).await;
@@ -1143,11 +1515,27 @@ impl Daemon {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
+        self.hid_do_rotated_checked(g, measured, deadline, already_probed, || true, f).await
+    }
+
+    pub(super) async fn hid_do_rotated_checked<F, C>(
+        &self, g: &mut Inner, measured: Option<Rotation>, deadline: Option<Instant>,
+        already_probed: bool, allow: C, f: F,
+    ) -> crate::error::Result<()>
+    where
+        C: FnMut() -> bool,
+        F: for<'h> FnOnce(&'h mut HidSession)
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
+    {
         let rot = match measured {
             Some(r) => r,
             None => self.hid_touch_rotation_by(g, deadline, already_probed).await.map_err(Error::preflight)?,
         };
-        self.hid_do_by(g, deadline, move |h| {
+        // Bind the verified rotation to the evidence it was determined
+        // under; `hid_do_checked` refuses (NotSent) if opening the
+        // session changed that evidence before the send.
+        let evidence = OrientationEvidence::capture(g, rot);
+        self.hid_do_checked(g, deadline, allow, Some(evidence), move |h| {
             h.rotation = rot;
             f(h)
         })
@@ -1323,6 +1711,9 @@ impl Daemon {
         if region.is_none() && feed_settle::latest_frame_enabled() {
             let total_started = Instant::now();
             let mut session_ms = 0u128;
+            if g.session.hid.latest_frame.as_ref().is_some_and(|c| c.is_invalid()) {
+                g.session.hid.latest_frame = None;
+            }
             if g.session.hid.latest_frame.is_none() {
                 if let Route::Native = self.route(g) {
                     let session_started = Instant::now();
@@ -1383,7 +1774,7 @@ impl Daemon {
                         .ok()
                         .flatten()
                 }
-                Some(c) => c.preview(),
+                Some(c) => c.preview().filter(|f| f.received_at.elapsed() <= max_age),
                 None => None,
             };
             if let Some(f) = frame {
@@ -1527,16 +1918,8 @@ pub(crate) fn hid_rotation(w: u32, h: u32, known: Option<(Duration, Rotation)>) 
     Ok(if recent == Some(Rotation::UpsideDown) { Rotation::UpsideDown } else { Rotation::Portrait })
 }
 
-/// Exact direction from this request's screenshot dimensions plus a
-/// cached direction, with the reuse guards: the cached direction
-/// must be fresh, its orientation class must match the screenshot
-/// (a class change means the device rotated since it was cached —
-/// the exact new direction is unconfirmable from dimensions alone,
-/// so do not send), it must agree with the published display
-/// geometry when there is one, and it must not cross a session
-/// rebuild. Portrait dimensions with no usable cache still confirm
-/// portrait (existing behaviour); landscape dimensions without a
-/// matching fresh exact direction never send.
+/// PNG size confirms only orientation class, never the exact direction.
+/// Require live-confirmed, current-view evidence even for portrait.
 pub(crate) fn orientation_from_shot(
     w: u32,
     h: u32,
@@ -1544,24 +1927,16 @@ pub(crate) fn orientation_from_shot(
     display_deg: Option<u16>,
     session_rebuilt: bool,
 ) -> Result<Rotation, String> {
-    if w == 0 || h == 0 || w == h {
-        return hid_rotation(w, h, None);
-    }
-    let shot_landscape = w > h;
-    let fresh = known.filter(|(age, _)| *age <= HID_ROTATION_MAX_AGE).map(|(_, r)| r);
-    if let Some(r) = fresh
-        && r.is_landscape() != shot_landscape
-    {
-        return Err(ictl_l10n::tr!(
-            "方向已变化且无法确认确切方向，没有发送触摸；重新截图后再试",
-            "The orientation changed and the exact direction can't be confirmed, no touch sent; take a screenshot and retry"
-        )
-        .into());
-    }
-    let usable = fresh.filter(|r| {
-        !session_rebuilt && display_deg.is_none_or(|d| d == r.degrees())
+    let usable = known.filter(|(age, r)| {
+        w > 0 && h > 0 && w != h
+            && *age <= HID_ROTATION_MAX_AGE && !session_rebuilt
+            && display_deg == Some(r.degrees())
+            && r.is_landscape() == (w > h)
     });
-    hid_rotation(w, h, usable.map(|r| (Duration::ZERO, r)))
+    usable.map(|(_, r)| r).ok_or_else(|| ictl_l10n::tr!(
+        "无法确认当前会话的确切方向，没有发送触摸；重新确认方向后再试",
+        "Cannot confirm the exact direction in the current session, no touch sent; confirm the direction and retry"
+    ).into())
 }
 
 /// Exact direction reuse from a fresh frame: only when an exact
@@ -1999,10 +2374,81 @@ mod tests {
         assert!(orientation_from_shot(2796, 1290, fresh(TopToLeft), Some(270), true).is_err());
         // Display geometry disagrees with the cache: no reuse.
         assert!(orientation_from_shot(2796, 1290, fresh(TopToLeft), Some(90), false).is_err());
-        // Stale cache: landscape never sends, portrait dimensions
-        // still confirm portrait.
+        // Stale cache: neither landscape nor portrait can prove direction.
         assert!(orientation_from_shot(2796, 1290, Some((Duration::from_secs(31), TopToLeft)), None, false).is_err());
-        assert_eq!(orientation_from_shot(1290, 2796, Some((Duration::from_secs(31), UpsideDown)), None, false), Ok(Portrait));
+        assert!(orientation_from_shot(1290, 2796, Some((Duration::from_secs(31), UpsideDown)), None, false).is_err());
+    }
+
+    #[test]
+    fn orientation_exit_reason_distinguishes_each_guard() {
+        let ok_ev = OrientationEvidenceDiag {
+            present: true, age_ms: 100, rotation_deg: 0,
+            generation_match: true, display_id_present: true,
+            display_id_match: true, display_deg: 0, session_rebuilt: false,
+        };
+        assert_eq!(orientation_exit_reason(1290, 2796, &ok_ev), "ok");
+        assert_eq!(orientation_exit_reason(0, 2796, &ok_ev), "invalid_size");
+        assert_eq!(orientation_exit_reason(100, 100, &ok_ev), "invalid_size");
+        let mut ev = ok_ev; ev.present = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "evidence_missing");
+        let mut ev = ok_ev; ev.generation_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "generation_mismatch");
+        let mut ev = ok_ev; ev.display_id_present = false; ev.display_id_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_id_missing");
+        let mut ev = ok_ev; ev.display_id_match = false;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_id_mismatch");
+        let mut ev = ok_ev; ev.age_ms = 31_000;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "evidence_expired");
+        let mut ev = ok_ev; ev.session_rebuilt = true;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "session_rebuilt");
+        let mut ev = ok_ev; ev.display_deg = -1;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_deg_missing");
+        let mut ev = ok_ev; ev.display_deg = 180;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "display_deg_mismatch");
+        // Landscape evidence against portrait shot, degrees agreeing
+        // with the evidence: only the class can reject.
+        let mut ev = ok_ev; ev.rotation_deg = 270; ev.display_deg = 270;
+        assert_eq!(orientation_exit_reason(1290, 2796, &ev), "class_mismatch");
+        // Every reason is distinct.
+        let reasons = ["ok","invalid_size","evidence_missing","generation_mismatch",
+            "display_id_missing","display_id_mismatch","evidence_expired","session_rebuilt",
+            "display_deg_missing","display_deg_mismatch","class_mismatch"];
+        let mut uniq = reasons.to_vec(); uniq.sort(); uniq.dedup();
+        assert_eq!(uniq.len(), reasons.len());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orientation_and_png_diag_cancel_lines() {
+        use std::sync::{Arc, Mutex};
+        // PNG guard abandoned by an outer deadline: one cancel line,
+        // image not obtained; finished guard emits no cancel.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink2 = sink.clone();
+        let run = async move {
+            let _g = PngDiag::start_collecting(Duration::from_secs(9), 3, sink2);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        };
+        assert!(tokio::time::timeout(Duration::from_secs(2), run).await.is_err());
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("png_capture_end") && l.contains("outcome=cancel") && l.contains("image_obtained=false")), "{lines:?}");
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        PngDiag::start_collecting(Duration::from_secs(9), 3, sink.clone()).finish("ok", true, 123);
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("outcome=ok") && l.contains("image_obtained=true") && l.contains("bytes=123")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("cancel")), "{lines:?}");
+        // Orientation guard dropped without exit: cancelled reason.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        drop(OrientationDiag::start_collecting(5, sink.clone()));
+        let lines = sink.lock().unwrap().clone();
+        assert!(lines.iter().any(|l| l.contains("orientation_diag_exit") && l.contains("reason=cancelled")), "{lines:?}");
+        // Explicit exit: exactly that reason, no cancelled line.
+        let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut d = OrientationDiag::start_collecting(5, sink.clone());
+        d.exit("screenshot", "evidence_expired", 5, "evidence_age_ms=31000");
+        drop(d);
+        let lines = sink.lock().unwrap().clone();
+        assert_eq!(lines.iter().filter(|l| l.contains("orientation_diag_exit")).count(), 1, "{lines:?}");
+        assert!(lines[0].contains("reason=evidence_expired"), "{lines:?}");
     }
 
     #[test]
@@ -2960,3 +3406,6 @@ mod tests {
         assert!(!d.record_display_size(&mut g).await, "unchanged display size is a no-op");
     }
 }
+
+#[cfg(test)]
+mod acceptance_tests;

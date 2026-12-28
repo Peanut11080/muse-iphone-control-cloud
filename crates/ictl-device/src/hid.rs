@@ -16,7 +16,7 @@ use idevice::{
     tcp::handle::AdapterHandle,
 };
 
-use crate::{DeviceError, Result, Rotation, ScreenSize, limit, media::ScreenMediaStream};
+use crate::{DeviceError, Result, Rotation, ScreenSize, diag, limit, media::ScreenMediaStream, rp};
 
 pub const HID_MAX: f64 = 65535.0;
 
@@ -388,6 +388,10 @@ impl InputRecovery {
 }
 
 pub struct HidSession {
+    /// Lease generation ticket of the owning tunnel: checked before every
+    /// input submission, so a revoked generation cannot send even through
+    /// an already-open session. Release/lift cleanup in `close` is exempt.
+    pub(crate) lease: Option<rp::LeaseTicket>,
     /// The display the gate's screen stream is for ([`crate::display`])
     display_id: i64,
     /// 设备竖放时的尺寸：HID 触摸坐标按竖放归一化
@@ -414,24 +418,41 @@ impl HidSession {
         screen: ScreenSize,
         max_bitrate: u32,
         display: Option<crate::display::DeviceDisplay>,
+        diag_id: u64,
+        lease: Option<rp::LeaseTicket>,
     ) -> Result<Self> {
+        if let Some(lease) = &lease {
+            lease.check()?;
+        }
         let display_id = display.as_ref().map_or(crate::display::DEFAULT_HID_DISPLAY, |d| d.id);
         // The HID gate: touches reach only the display this stream is for (a foldable's inner one is display 2)
-        let stream = crate::media::start(adapter, handshake, display_id, max_bitrate).await?;
+        let stream = crate::media::start(adapter, handshake, display_id, max_bitrate, diag_id).await?;
         // 时限加在这里而不是外层：外层取消会直接丢掉媒体流，走不到下面的 stop
         let clients =
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
                 // backboardd 要一点时间把 HID 设备和刚授权的媒体流对上
+                let stage = diag::Stage::start(diag_id, "hid_client_sleep", Some(Duration::from_millis(300)));
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let mut client = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
-                let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
-                let (surface, ready) = surface_and_keys_ready(&mut client, display.as_ref()).await?;
+                stage.finish(true);
+                let stage = diag::Stage::start(diag_id, "universalhid_connect", Some(Duration::from_secs(20)));
+                let client_res = UniversalHidServiceClient::connect_rsd(adapter, handshake).await;
+                stage.finish(client_res.is_ok());
+                let mut client = client_res?;
+                let stage = diag::Stage::start(diag_id, "indigo_connect", Some(Duration::from_secs(20)));
+                let indigo_res = IndigoHidClient::connect_rsd(adapter, handshake).await;
+                stage.finish(indigo_res.is_ok());
+                let indigo = indigo_res?;
+                let stage = diag::Stage::start(diag_id, "surface_keys_ready", Some(REACH_WAIT));
+                let ready_res = surface_and_keys_ready(&mut client, display.as_ref()).await;
+                stage.finish(ready_res.is_ok());
+                let (surface, ready) = ready_res?;
                 let touch = Touch { client, surface };
                 Ok::<_, DeviceError>((touch, indigo, ready))
             })
             .await;
         match clients {
             Ok((touch, indigo, (indigo_ready_at, answers))) => Ok(Self {
+                lease,
                 display_id,
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
@@ -448,6 +469,55 @@ impl HidSession {
                 stream.stop().await;
                 Err(e)
             }
+        }
+    }
+
+    /// Test-only HID session over in-memory duplex streams (no media
+    /// stream, no phone): lets offline daemon tests seed an already-open
+    /// session, or the session a rebuild would open, and observe whether
+    /// the daemon's send closure runs. The returned peers must be kept
+    /// alive for the session's writes to complete.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub async fn for_test(
+        screen: ScreenSize,
+        display_id: i64,
+    ) -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (touch_io, touch_peer) = tokio::io::duplex(65536);
+        let (indigo_io, indigo_peer) = tokio::io::duplex(65536);
+        let touch_client = UniversalHidServiceClient::new(
+            idevice::RemoteXpcClient::new(Box::new(touch_io) as Box<dyn ReadWrite>)
+                .await
+                .expect("duplex touch client"),
+        );
+        let indigo = IndigoHidClient::new(
+            idevice::RemoteXpcClient::new(Box::new(indigo_io) as Box<dyn ReadWrite>)
+                .await
+                .expect("duplex indigo client"),
+        );
+        (
+            Self {
+                lease: None,
+                display_id,
+                screen: screen.portrait(),
+                rotation: Rotation::Portrait,
+                recovery: InputRecovery::default(),
+                stream: None,
+                max_bitrate: 0,
+                touch: Touch { client: touch_client, surface: DIGITIZER_SURFACE_MAIN_TOUCHSCREEN },
+                indigo,
+                indigo_ready_at: None,
+                answers: false,
+            },
+            touch_peer,
+            indigo_peer,
+        )
+    }
+
+    fn check_lease(&self) -> Result<()> {
+        match &self.lease {
+            Some(lease) => lease.check(),
+            None => Ok(()),
         }
     }
 
@@ -478,6 +548,7 @@ impl HidSession {
     }
 
     pub async fn tap(&mut self, x: f64, y: f64) -> Result<()> {
+        self.check_lease()?;
         let (hx, hy) = self.hid_point((x, y))?;
         limit(ictl_l10n::text!("HID 点击", "HID tap"), Duration::from_secs(10), async {
             Ok(self.touch.tap(hx, hy).await?)
@@ -488,6 +559,7 @@ impl HidSession {
     /// 拖动：按时长换算采样数（每 20ms 一个点，至少 10 个），太快会被识别成点击。
     /// 在本层循环发采样点并实时记录最后落点 `self.recovery`，中途报错、超时或取消时 `close()` / 恢复逻辑能按真实位置抬指
     pub async fn drag(&mut self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<()> {
+        self.check_lease()?;
         let (x1, y1) = self.hid_point(from)?;
         let (x2, y2) = self.hid_point(to)?;
         let moving = gesture_time(seconds)?;
@@ -496,7 +568,7 @@ impl HidSession {
         let touch = &mut self.touch;
         let recovery = &mut self.recovery;
         limit(ictl_l10n::text!("HID 拖动", "HID drag"), d, async {
-            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
+            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch, &self.lease).await
         })
         .await
     }
@@ -504,6 +576,7 @@ impl HidSession {
     /// 按住再拖：按下后在起点按住 `hold` 秒（和 [`Self::long_press`] 一样每 100 毫秒重报一次位置），不抬起，接着
     /// 像 [`Self::drag`] 一样移到终点抬起并全程追踪 `self.recovery`。拖动主屏幕图标、列表排序这类要先长按才能拖的
     pub async fn held_drag(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, seconds: f64) -> Result<()> {
+        self.check_lease()?;
         let (x1, y1) = self.hid_point(from)?;
         let (x2, y2) = self.hid_point(to)?;
         let held = gesture_time(hold)?;
@@ -520,10 +593,25 @@ impl HidSession {
             recovery.contact = Some((x1, y1));
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+                if tokio::time::Instant::now() >= end {
+                    break;
+                }
+                // Re-check after the sleep: a revoke during it must not
+                // send another CONTACT. Release is cleanup at the last
+                // confirmed coordinate; keep recovery if it fails.
+                if let Some(lease) = &self.lease
+                    && let Err(e) = lease.check()
+                {
+                    if touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x1, y1, None).await.is_ok() {
+                        recovery.contact = None;
+                        recovery.tentative_contact = None;
+                    }
+                    return Err(e);
+                }
                 touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
             }
             // Start dragging from (x1, y1) with the finger still down, advancing `contact` at every sample.
-            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch).await
+            send_drag_samples(recovery, (x1, y1), (x2, y2), steps, Duration::from_millis(20), touch, &self.lease).await
         })
         .await
     }
@@ -532,6 +620,9 @@ impl HidSession {
     /// point (the first one touches down, later ones move it), false lifts it there. iOS works out taps, long presses
     /// and the speed of a swipe from these samples and their timing, the same way as from a real finger
     pub async fn touch(&mut self, contact: bool, x: f64, y: f64) -> Result<()> {
+        if contact {
+            self.check_lease()?;
+        }
         let (hx, hy) = self.hid_point((x, y))?;
         let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
@@ -553,6 +644,7 @@ impl HidSession {
     /// and the next gesture is lost (iPhone19,7, iOS 27.2.1: the first drag after unplugging during a viewer drag
     /// didn't turn the page, 6 of 6, up to 14 s later; the second always did). A release alone doesn't end it
     pub async fn finish_at(&mut self, (x, y): (u16, u16)) -> Result<()> {
+        self.check_lease()?;
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -564,6 +656,7 @@ impl HidSession {
     /// 长按：按下，按住 `seconds` 秒，抬起。按住时每 100 毫秒重报一次位置：只报一次的话，有的 App（微信）
     /// 会当成轻点（iCTRL 的做法）
     pub async fn long_press(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {
+        self.check_lease()?;
         let (hx, hy) = self.hid_point((x, y))?;
         let held = gesture_time(seconds)?;
         limit(ictl_l10n::text!("HID 长按", "HID long press"), held + Duration::from_secs(10), async {
@@ -571,21 +664,41 @@ impl HidSession {
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
             self.recovery.tentative_contact = None;
             self.recovery.contact = Some((hx, hy));
+            let mut revoked = None;
             while tokio::time::Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+                if tokio::time::Instant::now() >= end {
+                    break;
+                }
+                if let Some(lease) = &self.lease
+                    && let Err(e) = lease.check()
+                {
+                    revoked = Some(e);
+                    break;
+                }
                 self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
             }
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await?;
-            self.recovery.contact = None;
+            // RELEASE is cleanup and still goes out; only clear recovery
+            // when it actually completed.
+            let released = self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await;
+            if released.is_ok() {
+                self.recovery.contact = None;
+            }
+            if let Some(e) = revoked {
+                return Err(e);
+            }
+            released?;
             Ok(())
         })
         .await
     }
 
     pub async fn press(&mut self, button: Button) -> Result<()> {
+        self.check_lease()?;
         let (page, code, hold) = button.usage();
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
+            self.check_lease()?;
             self.indigo.send_button(page, code, ButtonState::Down).await?;
             // held from when the phone has it: released in the same instant, as a stalled link delivers the two, the
             // press does nothing (power key held back 400 ms over USB: 0 of 4)
@@ -598,6 +711,7 @@ impl HidSession {
 
     /// 只能输入美式键盘直接按得出的 ASCII；有不支持的字符时一个都不输
     pub async fn type_ascii(&mut self, text: &str) -> Result<()> {
+        self.check_lease()?;
         let keys: Vec<_> = text
             .chars()
             .map(|c| {
@@ -635,9 +749,11 @@ impl HidSession {
     }
 
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
+        self.check_lease()?;
         limit(name.to_owned(), Duration::from_secs(10), async {
             self.wait_indigo_ready().await;
-            send_command_shortcut_with(&mut self.recovery.held_modifier, key, &mut self.indigo).await
+            self.check_lease()?;
+            send_command_shortcut_with(&mut self.recovery.held_modifier, key, &mut self.indigo, &self.lease).await
         })
         .await
     }
@@ -645,23 +761,27 @@ impl HidSession {
     /// Keys by usage and modifier ([`Layout`]), `gap` after each: for a layout other than the US one of
     /// [`Self::type_ascii`]
     pub async fn type_usages(&mut self, keys: Vec<(u64, Option<u64>)>, gap: Duration) -> Result<()> {
+        self.check_lease()?;
         let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
         limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
             if keys.is_empty() && self.recovery.held_modifier.is_none() {
                 return Ok(());
             }
             self.wait_indigo_ready().await;
-            send_chords_with(&mut self.recovery.held_modifier, keys, gap, &mut self.indigo).await
+            self.check_lease()?;
+            send_chords_with_lease(&mut self.recovery.held_modifier, keys, gap, &mut self.indigo, &self.lease).await
         })
         .await
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
+        self.check_lease()?;
         if keys.is_empty() && self.recovery.held_modifier.is_none() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
-        send_keys_with(&mut self.recovery.held_modifier, keys, Duration::from_millis(12), &mut self.indigo).await
+        self.check_lease()?;
+        send_keys_with_lease(&mut self.recovery.held_modifier, keys, Duration::from_millis(12), &mut self.indigo, &self.lease).await
     }
 
     /// 屏幕媒体流的画面（控制台用）；流已经停了时为 None
@@ -783,9 +903,27 @@ async fn send_drag_samples<S: TouchSender>(
     steps: u32,
     delay: Duration,
     sender: &mut S,
+    lease: &Option<rp::LeaseTicket>,
 ) -> Result<()> {
     let steps = steps.max(1);
     for i in 0..steps {
+        // In-flight gate: a revoke mid-drag stops further contact samples;
+        // the release below is cleanup and still goes out so no finger is
+        // left down on the phone.
+        if let Some(lease) = lease {
+            if let Err(e) = lease.check() {
+                // Release at the last confirmed (or tentative) coordinate,
+                // never the drag target the finger never reached. Keep
+                // recovery when the release fails so close() can lift.
+                if let Some((rx, ry)) = recovery.contact.or(recovery.tentative_contact)
+                    && sender.send_touch(TOUCHSCREEN_STATE_RELEASE, rx, ry).await.is_ok()
+                {
+                    recovery.contact = None;
+                    recovery.tentative_contact = None;
+                }
+                return Err(e);
+            }
+        }
         let t = f64::from(i) / f64::from(steps);
         let x = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as u16;
         let y = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as u16;
@@ -803,6 +941,17 @@ async fn send_drag_samples<S: TouchSender>(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+    }
+    if let Some(lease) = lease
+        && let Err(e) = lease.check()
+    {
+        if let Some((rx, ry)) = recovery.contact.or(recovery.tentative_contact)
+            && sender.send_touch(TOUCHSCREEN_STATE_RELEASE, rx, ry).await.is_ok()
+        {
+            recovery.contact = None;
+            recovery.tentative_contact = None;
+        }
+        return Err(e);
     }
     sender.send_touch(TOUCHSCREEN_STATE_CONTACT, x2, y2).await?;
     recovery.contact = Some((x2, y2));
@@ -829,11 +978,20 @@ async fn send_command_shortcut_with<S: KeySender>(
     held_modifier: &mut Option<u64>,
     key: u64,
     sender: &mut S,
+    lease: &Option<rp::LeaseTicket>,
 ) -> Result<()> {
     release_held_modifier(held_modifier, sender).await?;
+    if let Some(lease) = lease {
+        lease.check()?;
+    }
     *held_modifier = Some(KEY_LEFT_GUI);
     sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
     let r = async {
+        // Modifier Down may have awaited across revocation. Its Up is cleanup,
+        // but the character Down must not begin on a revoked lease.
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
         sender.send_key(key, ButtonState::Down).await?;
         sender.send_key(key, ButtonState::Up).await
     }
@@ -848,30 +1006,61 @@ async fn send_command_shortcut_with<S: KeySender>(
 
 /// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
 /// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
+#[cfg(test)]
 async fn send_keys_with<S: KeySender>(
     held_modifier: &mut Option<u64>,
     keys: Vec<(u64, bool)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    send_keys_with_lease(held_modifier, keys, delay, sender, &None).await
+}
+
+async fn send_keys_with_lease<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    keys: Vec<(u64, bool)>,
+    delay: Duration,
+    sender: &mut S,
+    lease: &Option<rp::LeaseTicket>,
+) -> Result<()> {
     let keys = keys.into_iter().map(|(usage, shift)| (usage, shift.then_some(KEY_LEFT_SHIFT))).collect();
-    send_chords_with(held_modifier, keys, delay, sender).await
+    send_chords_with_lease(held_modifier, keys, delay, sender, lease).await
 }
 
 /// [`send_keys_with`], each key with the one modifier it is pressed under, if any (Shift, or Option for what a
 /// layout keeps there), tracked in `held_modifier` the same way.
+#[cfg(test)]
 async fn send_chords_with<S: KeySender>(
     held_modifier: &mut Option<u64>,
     keys: Vec<(u64, Option<u64>)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    send_chords_with_lease(held_modifier, keys, delay, sender, &None).await
+}
+
+async fn send_chords_with_lease<S: KeySender>(
+    held_modifier: &mut Option<u64>,
+    keys: Vec<(u64, Option<u64>)>,
+    delay: Duration,
+    sender: &mut S,
+    lease: &Option<rp::LeaseTicket>,
+) -> Result<()> {
     release_held_modifier(held_modifier, sender).await?;
     for (usage, modifier) in keys {
+        // Per-key gate: a revoke between keys stops further input;
+        // modifier Up below is cleanup and stays exempt.
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
         if let Some(modifier) = modifier {
             *held_modifier = Some(modifier);
             sender.send_key(modifier, ButtonState::Down).await?;
             let r = async {
+                // As for Command shortcuts, recheck after the modifier write.
+                if let Some(lease) = lease {
+                    lease.check()?;
+                }
                 sender.send_key(usage, ButtonState::Down).await?;
                 sender.send_key(usage, ButtonState::Up).await
             }
@@ -918,6 +1107,166 @@ mod tests {
             primary_usage: Some(4),
             primary_usage_page: Some(13),
         }
+    }
+
+
+    #[tokio::test]
+    async fn press_revoke_during_indigo_settle_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (mut h, _touch_peer, mut indigo_peer) = HidSession::for_test(SCREEN, 1).await;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        h.lease = Some(ticket.clone());
+        h.indigo_ready_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(50), indigo_peer.read(&mut buf)).await.is_ok() {}
+        let task = tokio::spawn(async move { h.press(Button::Home).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ticket.revoke_for_test();
+        let r = task.await.unwrap();
+        assert!(r.is_err(), "press crossing revoke in settle wait must not send: {r:?}");
+        // EOF (session dropped) or silence; never a report.
+        assert!(matches!(tokio::time::timeout(Duration::from_millis(300), indigo_peer.read(&mut buf)).await, Err(_) | Ok(Ok(0))),
+            "indigo bytes sent after revoke");
+    }
+
+    #[tokio::test]
+    async fn type_revoke_during_indigo_settle_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (mut h, _touch_peer, mut indigo_peer) = HidSession::for_test(SCREEN, 1).await;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        h.lease = Some(ticket.clone());
+        h.indigo_ready_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(50), indigo_peer.read(&mut buf)).await.is_ok() {}
+        let task = tokio::spawn(async move { h.type_ascii("a").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ticket.revoke_for_test();
+        let r = task.await.unwrap();
+        assert!(r.is_err(), "type crossing revoke in settle wait must not send: {r:?}");
+        assert!(matches!(tokio::time::timeout(Duration::from_millis(300), indigo_peer.read(&mut buf)).await, Err(_) | Ok(Ok(0))),
+            "indigo bytes sent after revoke");
+    }
+
+
+    #[tokio::test]
+    async fn command_shortcut_revoke_during_indigo_settle_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (mut h, _touch_peer, mut indigo_peer) = HidSession::for_test(SCREEN, 1).await;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        h.lease = Some(ticket.clone());
+        h.indigo_ready_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(50), indigo_peer.read(&mut buf)).await.is_ok() {}
+        let task = tokio::spawn(async move { h.select_all().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ticket.revoke_for_test();
+        let r = task.await.unwrap();
+        assert!(r.is_err(), "shortcut crossing revoke in settle wait must not send: {r:?}");
+        assert!(matches!(tokio::time::timeout(Duration::from_millis(300), indigo_peer.read(&mut buf)).await, Err(_) | Ok(Ok(0))),
+            "indigo bytes sent after revoke");
+    }
+
+    struct FakeTouch {
+        sent: Vec<(u8, u16, u16)>,
+        fail_release: bool,
+        revoke_after_contacts: Option<(usize, rp::LeaseTicket)>,
+        contacts: usize,
+    }
+    impl TouchSender for FakeTouch {
+        async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
+            self.sent.push((state, x, y));
+            if state == TOUCHSCREEN_STATE_RELEASE && self.fail_release {
+                return Err(DeviceError::Idevice("release failed".into()));
+            }
+            if state == TOUCHSCREEN_STATE_CONTACT {
+                self.contacts += 1;
+                if let Some((n, t)) = &self.revoke_after_contacts
+                    && self.contacts >= *n { t.revoke_for_test(); }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn drag_revoke_releases_at_last_confirmed_and_retains_recovery_on_release_failure() {
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        let mut sender = FakeTouch { sent: vec![], fail_release: true, revoke_after_contacts: Some((1, ticket.clone())), contacts: 0 };
+        let mut recovery = InputRecovery::default();
+        let r = send_drag_samples(&mut recovery, (10, 10), (100, 100), 10, Duration::from_millis(1), &mut sender, &Some(ticket)).await;
+        assert!(r.is_err());
+        assert_eq!(sender.sent.last().copied(), Some((TOUCHSCREEN_STATE_RELEASE, 10, 10)),
+            "release must go to last confirmed contact, not drag target: {:?}", sender.sent);
+        assert_eq!(recovery.contact, Some((10, 10)), "failed release must retain recovery for close()");
+    }
+
+    #[tokio::test]
+    async fn drag_revoke_release_success_clears_recovery() {
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        let mut sender = FakeTouch { sent: vec![], fail_release: false, revoke_after_contacts: Some((1, ticket.clone())), contacts: 0 };
+        let mut recovery = InputRecovery::default();
+        let r = send_drag_samples(&mut recovery, (10, 10), (100, 100), 10, Duration::from_millis(1), &mut sender, &Some(ticket)).await;
+        assert!(r.is_err());
+        assert_eq!(sender.sent.last().copied(), Some((TOUCHSCREEN_STATE_RELEASE, 10, 10)));
+        assert_eq!(recovery.contact, None);
+    }
+
+    #[tokio::test]
+    async fn drag_revoke_before_final_contact_does_not_send_it() {
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        // steps=2: revoke on 2nd sample; final CONTACT at target must not follow
+        let mut sender = FakeTouch { sent: vec![], fail_release: false, revoke_after_contacts: Some((2, ticket.clone())), contacts: 0 };
+        let mut recovery = InputRecovery::default();
+        let r = send_drag_samples(&mut recovery, (10, 10), (100, 100), 2, Duration::from_millis(1), &mut sender, &Some(ticket)).await;
+        assert!(r.is_err(), "revoke before final contact: {r:?} sent={:?}", sender.sent);
+        assert!(!sender.sent.contains(&(TOUCHSCREEN_STATE_CONTACT, 100, 100)), "final contact sent after revoke: {:?}", sender.sent);
+        assert_eq!(sender.sent.last().map(|s| s.0), Some(TOUCHSCREEN_STATE_RELEASE));
+    }
+
+    /// Bytes on touch peer after revoke, in units of the first CONTACT report's length.
+    async fn frames_after_revoke(long: bool) -> (usize, bool) {
+        use tokio::io::AsyncReadExt;
+        let (mut h, mut touch_peer, _indigo_peer) = HidSession::for_test(SCREEN, 1).await;
+        let ticket = rp::LeaseTicket::isolated_for_test();
+        h.lease = Some(ticket.clone());
+        let mut buf = [0u8; 4096];
+        while tokio::time::timeout(Duration::from_millis(50), touch_peer.read(&mut buf)).await.is_ok() {}
+        let task = tokio::spawn(async move {
+            if long { h.long_press(10.0, 10.0, 1.0).await } else { h.held_drag((10.0, 10.0), (100.0, 100.0), 1.0, 0.1).await }
+        });
+        // first CONTACT report length (RELEASE report is the same size)
+        let report_len = tokio::time::timeout(Duration::from_secs(2), touch_peer.read(&mut buf)).await.unwrap().unwrap();
+        assert!(report_len > 0);
+        tokio::time::sleep(Duration::from_millis(30)).await; // inside 100ms hold sleep
+        ticket.revoke_for_test();
+        let mut bytes = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_millis(400), touch_peer.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => bytes += n,
+                _ => break,
+            }
+            if task.is_finished() {
+                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(100), touch_peer.read(&mut buf)).await {
+                    bytes += n;
+                }
+                break;
+            }
+        }
+        let ok = task.await.unwrap().is_ok();
+        (bytes / report_len.max(1), ok)
+    }
+
+    #[tokio::test]
+    async fn long_press_revoke_during_hold_sleep_sends_only_release() {
+        let (frames, ok) = frames_after_revoke(true).await;
+        assert_eq!(frames, 1, "only RELEASE report may follow revoke during hold sleep");
+        assert!(!ok, "revoked long_press must not report success");
+    }
+
+    #[tokio::test]
+    async fn held_drag_revoke_during_hold_sleep_sends_only_release() {
+        let (frames, ok) = frames_after_revoke(false).await;
+        assert_eq!(frames, 1, "only RELEASE report may follow revoke during hold sleep");
+        assert!(!ok, "revoked held_drag must not report success");
     }
 
     #[test]
@@ -1181,7 +1530,7 @@ mod tests {
             log.push((state, x, y));
             Ok(())
         });
-        send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap();
+        send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender, &None).await.unwrap();
         assert_eq!(rec.confirmed_contact(), None);
         assert_eq!(rec.tentative_contact, None);
         assert_eq!(log.len(), 6);
@@ -1200,7 +1549,7 @@ mod tests {
             Ok(())
         });
         let err =
-            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap_err();
+            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender, &None).await.unwrap_err();
         assert!(err.to_string().contains("link dropped mid-drag"));
         assert_eq!(
             rec.confirmed_contact(),
@@ -1218,7 +1567,7 @@ mod tests {
             Ok(())
         });
         let err =
-            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender).await.unwrap_err();
+            send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender, &None).await.unwrap_err();
         assert!(err.to_string().contains("release failed"));
         assert_eq!(rec.confirmed_contact(), Some((500, 600)));
 
@@ -1230,7 +1579,7 @@ mod tests {
                 sent += 1;
                 Ok(())
             });
-            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::from_secs(10), &mut sender);
+            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::from_secs(10), &mut sender, &None);
             let res = tokio::time::timeout(Duration::from_millis(20), fut).await;
             assert!(res.is_err(), "drag should be cancelled during inter-sample sleep");
             assert_eq!(sent, 1);
@@ -1251,7 +1600,7 @@ mod tests {
         let mut rec = InputRecovery::default();
         {
             let mut sender = PendingTouch;
-            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender);
+            let fut = send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut sender, &None);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
         assert_eq!(rec.contact, None, "unconfirmed sample 0 must NOT promote into confirmed contact");
@@ -1267,7 +1616,7 @@ mod tests {
         // 6. Immediate error on sample 0 leaves both `contact` and `tentative_contact` as `None`.
         let mut rec = InputRecovery::default();
         let mut err_sender = FnTouch(|_s, _x, _y| Err(DeviceError::Idevice("sample 0 failed".into())));
-        assert!(send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut err_sender).await.is_err());
+        assert!(send_drag_samples(&mut rec, (100, 200), (500, 600), 4, Duration::ZERO, &mut err_sender, &None).await.is_err());
         assert_eq!(rec.confirmed_contact(), None);
         assert_eq!(rec.tentative_contact, None);
         assert!(rec.take_close_actions().is_empty());
@@ -1465,7 +1814,7 @@ mod tests {
         let mut held = None;
         let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
         {
-            let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
+            let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd, &None);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
         assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");

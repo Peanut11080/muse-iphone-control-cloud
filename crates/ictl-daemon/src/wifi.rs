@@ -150,6 +150,8 @@ impl Daemon {
     }
 
     pub(crate) async fn block_wifi(&self, g: &mut Inner, udid: &str) {
+        // Identity/auth revocation: no in-flight session build may publish.
+        ictl_device::rp::revoke_session_leases();
         if !g.persisted.wifi_enabled(udid) {
             return;
         }

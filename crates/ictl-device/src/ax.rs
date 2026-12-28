@@ -209,6 +209,7 @@ impl Tunnel {
 
     /// Opens (or reuses) the accessibility session, bounding both port connection and DTX handshake to `deadline`.
     async fn ax_within(&mut self, deadline: Instant) -> Result<&AxSession> {
+        self.check_lease()?;
         if !self.ax_open() {
             self.ax = None;
             self.ax_cache.on_ax_session_reset();
@@ -247,6 +248,10 @@ impl Tunnel {
             })?;
             let hs_wait = rem2.min(self.ax_connect_wait());
             let s = AxSession::connect(stream, hs_wait).await?.with_request_timeout(self.ax_request_timeout);
+            if let Err(e) = self.check_lease() {
+                s.close().await;
+                return Err(e);
+            }
             tracing::debug!("remoteAXService: opened");
             self.ax = Some(s);
         }
@@ -361,6 +366,7 @@ impl Tunnel {
             at: now,
         };
         screen.apply_overlays(ov);
+        self.check_lease()?;
         self.ax_cache.ax_empty_pid = next_empty_pid(
             self.ax_cache.ax_empty_pid,
             screen.app.len(),
@@ -409,6 +415,7 @@ impl Tunnel {
                     at: Instant::now(),
                 };
                 screen.apply_overlays(ov);
+                self.check_lease()?;
                 return Ok(screen);
             }
         }
@@ -494,6 +501,7 @@ impl Tunnel {
             return Err(nothing_read());
         }
         let springboard_front = is_springboard_front(sb, app.pid);
+        self.check_lease()?;
         Ok(AxScreen {
             app: elements,
             app_complete: app_cutoff.is_none(),
@@ -512,6 +520,7 @@ impl Tunnel {
     pub async fn ax_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
         let s = self.ax().await?;
         let (mut elements, _) = s.walk_report(object, 1, wait, 0).await?;
+        self.check_lease()?;
         Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
     }
 
@@ -519,13 +528,17 @@ impl Tunnel {
     /// request (about 10 ms), nothing under it. None: the element is gone
     pub async fn ax_typing_element(&mut self, object: ObjectRef, wait: Duration) -> Result<Option<Element>> {
         let s = self.ax().await?;
-        Ok(s.element_attrs_within(object, &ictl_ax::tree::attr::TYPING_FIELD, wait).await?)
+        let r = s.element_attrs_within(object, &ictl_ax::tree::attr::TYPING_FIELD, wait).await?;
+        self.check_lease()?;
+        Ok(r)
     }
 
     /// The on-screen keyboard's `space` and return/submit keys under `app` without walking the full screen
     pub async fn ax_keyboard_keys(&mut self, app: ObjectRef, wait: Duration) -> Result<ictl_ax::KeyboardKeys> {
         let s = self.ax().await?;
-        Ok(s.keyboard_keys_within(app, wait).await?)
+        let r = s.keyboard_keys_within(app, wait).await?;
+        self.check_lease()?;
+        Ok(r)
     }
 
     /// The element on top at a point of the screen, whichever process draws it: one request, about 10 ms
@@ -536,7 +549,9 @@ impl Tunnel {
     /// it covered). Whoever routes touches to another display (#392) passes that display's `displayId` here too
     pub async fn ax_element_at(&mut self, x: f64, y: f64, wait: Duration) -> Result<Option<ObjectRef>> {
         let s = self.ax().await?;
-        Ok(s.element_at_within(x, y, None, wait).await?)
+        let r = s.element_at_within(x, y, None, wait).await?;
+        self.check_lease()?;
+        Ok(r)
     }
 
     /// What SpringBoard shows over the app of process `app_pid` (alerts, banners, its status bar); empty when
@@ -547,7 +562,11 @@ impl Tunnel {
     }
 
     async fn ax_overlays_report_until(&mut self, app_pid: i64, deadline: Instant) -> AxOverlays {
-        run_overlays_report_until(app_pid, deadline, TunnelOverlayOps(self)).await
+        let ov = run_overlays_report_until(app_pid, deadline, TunnelOverlayOps(self)).await;
+        if self.check_lease().is_err() {
+            return AxOverlays { elements: Vec::new(), cutoff: Some(ictl_ax::WalkCutoff::Unreadable), springboard_pid: None };
+        }
+        ov
     }
 
     /// The elements SpringBoard (process `sb`) shows: alerts, banners, the status bar, with session open, root lookup,
@@ -612,7 +631,9 @@ impl Tunnel {
 
     async fn ax_frontmost_app_with_connect(&mut self, wait: Duration, connect_wait: Duration) -> Result<ObjectRef> {
         let s = self.ax_within(Instant::now() + connect_wait).await?;
-        frontmost(s, wait).await
+        let r = frontmost(s, wait).await?;
+        self.check_lease()?;
+        Ok(r)
     }
 
     /// The frontmost app's process (one request, no walk)
@@ -2268,6 +2289,8 @@ mod wedge_tests {
         };
         let mut tunnel = Tunnel {
             adapter: idevice::tcp::adapter::Adapter::new(Box::new(ours), ip(1), ip(2)).to_async_handle(),
+            shared_lease: false,
+            lease: None,
             handshake: idevice::rsd::RsdHandshake {
                 services: [(ictl_ax::SERVICE.to_owned(), service)].into(),
                 protocol_version: 0,
@@ -2278,6 +2301,9 @@ mod wedge_tests {
             ax: None,
             ax_cache: SpringBoardCache::default(),
             screenshots: None,
+            test_png: None,
+            test_close_delay: None,
+            test_next_hid: None,
             app_service: None,
             pasteboard: Default::default(),
             display_info: None,

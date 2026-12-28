@@ -90,6 +90,12 @@ impl Daemon {
         count: u32,
         view: Option<&str>,
     ) -> crate::error::Result<String> {
+        self.tap_checked(g, x, y, count, view, || true).await
+    }
+
+    pub(crate) async fn tap_checked<C: FnMut() -> bool + Send>(
+        &self, g: &mut Inner, x: f64, y: f64, count: u32, view: Option<&str>, mut may_continue: C,
+    ) -> crate::error::Result<String> {
         if !(1..=MAX_TAP_COUNT).contains(&count) {
             return Err(Error::preflight(ictl_l10n::trf!(
                 "count 要是 1 到 {MAX_TAP_COUNT} 的整数",
@@ -112,12 +118,16 @@ impl Daemon {
             }
         };
         let prepare_ms = t_tap.elapsed().as_millis();
+        let mut allow = || tap_remaining(deadline).is_none_or(|left| !left.is_zero()) && may_continue();
+        if !allow() {
+            return Err(Error::preflight(ictl_l10n::tr!("点按已取消或预算已耗尽，未发送", "Tap cancelled or out of budget before submission")));
+        }
         let pos = format!("({},{})", fmt_g(x), fmt_g(y));
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
         let native = match self.route(g) {
             Route::Wda { client: w, then } => {
                 // 只有连不上才退到 HID；超时说明请求已发出，再用 HID 做一遍可能点两次
-                let r = if count > 1 { w.multi_tap(x, y, count).await } else { w.tap(x, y).await };
+                let r = w.tap_checked(x, y, count, deadline, &mut allow).await;
                 match r {
                     Ok(()) => return Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}")),
                     Err(WdaError::Unavailable(_)) if view.is_none() && then.has_hid() => then == After::Native,
@@ -131,7 +141,7 @@ impl Daemon {
                 return Err(Error::preflight(wda_down(&g.conn.state, g.conn.info.as_ref())));
             }
         };
-        self.hid_do_rotated_by(g, measured, deadline, probed, move |h| {
+        self.hid_do_rotated_checked(g, measured, deadline, probed, &mut allow, move |h| {
             Box::pin(async move {
                 for i in 0..count {
                     if i > 0 {

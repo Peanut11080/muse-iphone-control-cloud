@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(super) fn presend_budget_error() -> WdaError {
+    WdaError::BeforeInput(Box::new(WdaError::Unavailable(
+        ictl_l10n::text!("请求已取消或预算已耗尽，未发送", "Request cancelled or out of budget before submission"),
+    )))
+}
+
 impl<T: Transport> WdaClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
@@ -41,9 +47,16 @@ impl<T: Transport> WdaClient<T> {
         timeout: Duration,
         abandon: Option<&str>,
     ) -> Result<Value> {
+        self.call_or_abandon_checked(method, path, body, timeout, abandon, None, || true).await
+    }
+
+    async fn call_or_abandon_checked<C: FnMut() -> bool + Send>(
+        &self, method: &str, path: &str, body: Option<Value>, timeout: Duration,
+        abandon: Option<&str>, deadline: Option<Instant>, allow: C,
+    ) -> Result<Value> {
         // `/status` 不经 XCTest：WDA 半死时它照样应答，不能拿它算 WDA 还活着
         if path == "/status" {
-            return self.send(method, path, body, timeout).await;
+            return self.send_checked(method, path, body, timeout, deadline, allow).await;
         }
         // 已判定卡死：不再发、不再一次次等超时（一个工具调用里接连几个请求，每个都等满时限的话，
         // 设备会被占好几分钟，守护进程没机会重启 WDA）
@@ -54,7 +67,7 @@ impl<T: Transport> WdaClient<T> {
                 "WDA is considered stuck: {why}; waiting for the daemon to restart it"
             )));
         }
-        let r = self.send(method, path, body, timeout).await;
+        let r = self.send_checked(method, path, body, timeout, deadline, allow).await;
         match &r {
             Err(e) if e.no_answer() => {
                 if let Some(sid) = abandon {
@@ -101,8 +114,17 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
+        self.send_checked(method, path, body, timeout, None, || true).await
+    }
+
+    async fn send_checked<C: FnMut() -> bool + Send>(
+        &self, method: &str, path: &str, body: Option<Value>, timeout: Duration, deadline: Option<Instant>, allow: C,
+    ) -> Result<Value> {
         let body = body.map(|b| b.to_string().into_bytes());
-        let (status, raw) = self.transport.send(method, path, body, timeout).await.map_err(|e| match e.kind() {
+        let (status, raw) = self.transport.send_checked(method, path, body, timeout, deadline, allow).await.map_err(|e| match e.kind() {
+            _ if crate::http::was_presend_refused(&e) => WdaError::BeforeInput(Box::new(WdaError::Unavailable(
+                ictl_l10n::text!("请求已取消或预算已耗尽，未发送", "Request cancelled or out of budget before submission"),
+            ))),
             std::io::ErrorKind::TimedOut => WdaError::Timeout(e.to_string().into()),
             crate::http::WRITE_FAILED if acts(method, path) => WdaError::Write(e.to_string().into()),
             crate::http::AFTER_SENT => WdaError::Interrupted(e.to_string().into()),
@@ -187,12 +209,35 @@ impl<T: Transport> WdaClient<T> {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        self.in_session_checked(method, path, body, timeout, None, || true).await
+    }
+
+    pub(super) async fn in_session_checked<C: FnMut() -> bool + Send>(
+        &mut self, method: &str, path: &str, body: Option<Value>,
+        timeout: Duration, deadline: Option<Instant>, mut allow: C,
+    ) -> Result<Value> {
         for attempt in 0..2 {
             let input = acts(method, path);
-            let sid = self.session_id().await.map_err(|e| if input { e.before_input() } else { e })?;
+            let session = match deadline {
+                Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), self.session_id()).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.forget_session();
+                        return Err(presend_budget_error());
+                    }
+                },
+                None => self.session_id().await,
+            };
+            let sid = session.map_err(|e| if input { e.before_input() } else { e })?;
+            // Only refuse before dispatch; never reinterpret a lost ack as cancellation.
+            if input && !allow() {
+                return Err(WdaError::BeforeInput(Box::new(WdaError::Unavailable(
+                    ictl_l10n::text!("请求已取消或预算已耗尽，未发送", "Request cancelled or out of budget before submission"),
+                ))));
+            }
             let abandon = input.then_some(sid.as_str());
             let r =
-                self.call_or_abandon(method, &format!("/session/{sid}{path}"), body.clone(), timeout, abandon).await;
+                self.call_or_abandon_checked(method, &format!("/session/{sid}{path}"), body.clone(), timeout, abandon, deadline, &mut allow).await;
             match r {
                 Err(WdaError::Remote { kind, .. }) if attempt == 0 && kind == "invalid session id" => {
                     self.forget_session();

@@ -622,6 +622,9 @@ struct FrameMeta { seq: u64, received_at: Instant }
 /// time, or a JPEG was produced but rejected by the freshness check.
 #[derive(Default)]
 struct LatestDiag {
+    // Once source/output correspondence is uncertain, refuse frames until
+    // a new decoder is created. Never clear metadata under a running child.
+    invalid: AtomicBool,
     src_frames: std::sync::atomic::AtomicU64,
     src_keyframes: std::sync::atomic::AtomicU64,
     decoded: std::sync::atomic::AtomicU64,
@@ -662,13 +665,14 @@ impl LatestFrameCache {
         // continuous decoding does not ask per screenshot; recovery after
         // lag/drop asks again in the writer loop.
         feed.request_keyframe();
-        let args = ["-hide_banner","-loglevel","error","-nostats","-probesize","32768","-analyzeduration","0","-flags","low_delay","-threads","1","-f","hevc","-i","pipe:0","-fps_mode","passthrough","-q:v","3","-f","mjpeg","-flush_packets","1","pipe:1"];
+        let args = ["-hide_banner","-loglevel","error","-xerror","-nostats","-probesize","32768","-analyzeduration","0","-flags","low_delay","-threads","1","-f","hevc","-i","pipe:0","-fps_mode","passthrough","-q:v","3","-f","mjpeg","-flush_packets","1","pipe:1"];
         let PipedFfmpeg { child, mut stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, &args).ok()?;
         let (tx, slot) = watch::channel(None);
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(2)));
         let _stderr = AbortOnDrop(tokio::spawn(drain_stderr(stderr, "latest_frame ffmpeg", tail, 20)));
-        // Source metas in write order; reader pops one per decoded JPEG
-        // (passthrough fps keeps 1:1), binding image to source frame.
+        // FIFO can only be used conservatively for a stream declaring no
+        // reorder. Decoder skips may make labels older than the picture;
+        // never clear/rebase the FIFO while this decoder can still output.
         let metas: Arc<Mutex<VecDeque<FrameMeta>>> = Arc::new(Mutex::new(VecDeque::new()));
         let diag = Arc::new(LatestDiag::default());
         let diag_w = Arc::clone(&diag);
@@ -679,11 +683,17 @@ impl LatestFrameCache {
             let mut need_key = true;
             let mut seq = 0u64;
             if let Some(kf) = feed.last_keyframe() {
+                if ictl_device::hevc_no_reorder(&kf.data) != Some(true) {
+                    tracing::info!("latest_frame unsafe/unknown SPS reorder, falling back to PNG");
+                    diag_w.invalid.store(true, Ordering::Release);
+                    return;
+                }
                 // Replay is decoder warm-up only; its meta is stamped in the
                 // past so it can never pass operation-mode newness.
                 seq += 1;
                 metas_w.lock().unwrap().push_back(FrameMeta { seq, received_at: Instant::now() - Duration::from_secs(3600) });
                 if ictl_video::hevc::write_frame(&mut stdin, &kf.data).await.is_ok() { need_key = false; }
+                else { diag_w.invalid.store(true, Ordering::Release); return; }
             }
             let mut last_key_req = Instant::now();
             loop {
@@ -695,7 +705,7 @@ impl LatestFrameCache {
                 } else { rx.recv().await };
                 match recv {
                     Ok(frame) => {
-                        let received_at = Instant::now();
+                        let received_at = frame.received_at;
                         diag_w.src_frames.fetch_add(1, Ordering::Relaxed);
                         if frame.key { diag_w.src_keyframes.fetch_add(1, Ordering::Relaxed); }
                         *diag_w.last_src_at.lock().unwrap() = Some(received_at);
@@ -703,29 +713,41 @@ impl LatestFrameCache {
                             if last_key_req.elapsed() > Duration::from_millis(300) { feed.request_keyframe(); last_key_req = Instant::now(); }
                             continue; // undecodable without IDR; don't queue meta
                         }
+                        if frame.key && ictl_device::hevc_no_reorder(&frame.data) != Some(true) {
+                            tracing::info!("latest_frame unsafe/unknown SPS reorder, falling back to PNG");
+                            break;
+                        }
                         need_key = false;
                         seq += 1;
                         { let mut q = metas_w.lock().unwrap();
-                          if q.len() > 240 { q.clear(); need_key = true; feed.request_keyframe(); continue; }
+                          if q.len() >= 240 || q.back().is_some_and(|m| m.received_at > received_at) {
+                              tracing::info!("latest_frame metadata overflow/ordering fault; invalidating decoder");
+                              feed.request_keyframe(); break;
+                          }
                           q.push_back(FrameMeta { seq, received_at }); }
                         if ictl_video::hevc::write_frame(&mut stdin, &frame.data).await.is_err() { break; }
                     }
-                    Err(RecvError::Lagged(_)) => { need_key = true; metas_w.lock().unwrap().clear(); feed.request_keyframe(); }
+                    Err(RecvError::Lagged(_)) => {
+                        tracing::info!("latest_frame feed lag; invalidating decoder instead of rebasing FIFO");
+                        feed.request_keyframe(); break;
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }
+            diag_w.invalid.store(true, Ordering::Release);
         }));
         let metas_r = Arc::clone(&metas);
         let _reader = AbortOnDrop(tokio::spawn(async move {
             let metas = metas_r;
             let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
             let mut chunk = [0u8; 65536];
-            loop {
+            'decode: loop {
                 match stdout.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if diag_r.invalid.load(Ordering::Acquire) { break; }
                         buf.extend_from_slice(&chunk[..n]);
-                        if buf.len() > 3 * 1024 * 1024 { buf.clear(); continue; }
+                        if buf.len() > 3 * 1024 * 1024 { break; }
                         while let Some(end) = find_jpeg_end(&buf) {
                             let frame: Vec<u8> = buf.drain(..end).collect();
                             if frame.starts_with(&[0xFF, 0xD8]) {
@@ -734,17 +756,19 @@ impl LatestFrameCache {
                                     *diag_r.last_decoded_src_at.lock().unwrap() = Some(meta.received_at);
                                     tracing::debug!("latest_frame decoded gen={generation} seq={} age={}ms bytes={}", meta.seq, meta.received_at.elapsed().as_millis(), frame.len());
                                     let _ = tx.send(Some(LatestDecodedFrame { generation, seq: meta.seq, received_at: meta.received_at, jpeg: Arc::new(frame) }));
-                                }
-                            }
+                                } else { break 'decode; }
+                            } else { break 'decode; }
                         }
                     }
                 }
             }
+            diag_r.invalid.store(true, Ordering::Release);
         }));
         tracing::debug!("latest_frame cache started gen={generation}");
         Some(Self { feed, generation, slot, diag, metas, _child: child, _writer, _reader, _stderr })
     }
     pub(crate) fn generation(&self) -> u64 { self.generation }
+    pub(crate) fn is_invalid(&self) -> bool { self.diag.invalid.load(Ordering::Acquire) }
     /// Operation mode: wait (existing budget, not extended) for a frame from
     /// this session whose source arrived after `request_started`. No IDR is
     /// requested here; healthy decoding is continuous. None => caller must
@@ -755,7 +779,8 @@ impl LatestFrameCache {
         let dec0 = self.diag.decoded.load(Ordering::Relaxed);
         let mut last_ask = request_started;
         loop {
-            if let Some(f) = self.slot.borrow().clone() {
+            if self.is_invalid() { return None; }
+            if let Some(f) = self.preview() {
                 if f.is_new_for(self.generation, request_started) { return Some(f); }
             }
             if Instant::now() >= deadline {
@@ -798,7 +823,10 @@ impl LatestFrameCache {
         }
     }
     /// Preview mode only: latest decoded frame however old, age annotated by caller.
-    pub(crate) fn preview(&self) -> Option<LatestDecodedFrame> { self.slot.borrow().clone() }
+    pub(crate) fn preview(&self) -> Option<LatestDecodedFrame> {
+        let frame = self.slot.borrow().clone();
+        if self.is_invalid() { None } else { frame }
+    }
 }
 fn find_jpeg_end(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == [0xFF, 0xD9]).map(|i| i + 2)
@@ -1184,3 +1212,7 @@ mod tests {
         assert_eq!(find_ffmpeg(&[missing, as_dir, no_exec, first_exec.clone(), second_exec]), Some(first_exec));
     }
 }
+
+#[cfg(test)]
+#[path = "hevc_acceptance.rs"]
+mod hevc_acceptance;

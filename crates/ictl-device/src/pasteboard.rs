@@ -21,7 +21,7 @@ use idevice::{
     tcp::handle::AdapterHandle,
 };
 
-use crate::Result;
+use crate::{Result, rp};
 use crate::kept::Held;
 
 const SERVICE: &str = "com.apple.coredevice.pasteboardservice";
@@ -127,14 +127,25 @@ impl PasteboardPool {
 
     /// 读通用剪贴板。`matchSource`：数据是不是直接带着由放进去的 App 决定，不让手机现取每一项
     /// （`allResolved` 遇到别的 App 承诺的大数据可能要等很久）
-    pub(crate) async fn read(&mut self, adapter: &mut AdapterHandle, handshake: &mut RsdHandshake) -> Result<Contents> {
+    pub(crate) async fn read(
+        &mut self,
+        adapter: &mut AdapterHandle,
+        handshake: &mut RsdHandshake,
+        lease: &Option<rp::LeaseTicket>,
+    ) -> Result<Contents> {
         if let Some(mut h) = self.reader.take().filter(Held::fresh) {
             match h.client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await {
                 Ok(s) => {
+                    if let Some(lease) = lease {
+                        lease.check()?;
+                    }
                     self.reader = Some(Held::new(h.client));
                     return Ok(Contents::from_snapshot(&s));
                 }
                 Err(e) => {
+                    if let Some(lease) = lease {
+                        lease.check()?;
+                    }
                     tracing::debug!("pasteboard read on kept connection failed, reconnecting: {e}");
                 }
             }
@@ -142,6 +153,9 @@ impl PasteboardPool {
         let mut c: PasteboardServiceClient<Box<dyn ReadWrite>> =
             PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
         let s = c.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::MatchSource).await?;
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
         self.reader = Some(Held::new(c));
         Ok(Contents::from_snapshot(&s))
     }
@@ -152,15 +166,24 @@ impl PasteboardPool {
         adapter: &mut AdapterHandle,
         handshake: &mut RsdHandshake,
         items: &[Item],
+        lease: &Option<rp::LeaseTicket>,
     ) -> Result<()> {
         let meta = source_metadata();
         if let Some(mut h) = self.writer.take().filter(Held::fresh) {
             match h.client.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await {
                 Ok(()) => {
+                    if let Some(lease) = lease {
+                        lease.check()?;
+                    }
                     self.writer = Some(Held::new(h.client));
                     return Ok(());
                 }
                 Err(e) => {
+                    // No reconnect-and-rewrite after a revoke (the first
+                    // write may already have landed: result unknown).
+                    if let Some(lease) = lease {
+                        lease.check()?;
+                    }
                     tracing::debug!("pasteboard write on kept connection failed, reconnecting: {e}");
                 }
             }
@@ -168,6 +191,9 @@ impl PasteboardPool {
         let mut w: PasteboardServiceClient<Box<dyn ReadWrite>> =
             PasteboardServiceClient::connect_rsd(adapter, handshake).await?;
         w.set_items(GENERAL_PASTEBOARD, items, Some(&meta)).await?;
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
         self.writer = Some(Held::new(w));
         Ok(())
     }

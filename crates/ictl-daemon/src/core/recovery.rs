@@ -235,7 +235,11 @@ impl SessionRecovery {
         mut rx: watch::Receiver<Option<RecoveryOutcome>>,
         budget: Duration,
     ) -> Option<RecoveryOutcome> {
-        tokio::time::timeout(budget, async {
+        let deadline = tokio::time::Instant::now() + budget;
+        // A ready watch value at the exact cutoff must not outrank
+        // the caller's cutoff (Timeout polls its inner future first).
+        if budget.is_zero() { return None; }
+        let outcome = tokio::time::timeout_at(deadline, async {
             loop {
                 if let Some(outcome) = rx.borrow_and_update().clone() {
                     return Some(outcome);
@@ -247,7 +251,8 @@ impl SessionRecovery {
         })
         .await
         .ok()
-        .flatten()
+        .flatten();
+        if tokio::time::Instant::now() >= deadline { None } else { outcome }
     }
 }
 
