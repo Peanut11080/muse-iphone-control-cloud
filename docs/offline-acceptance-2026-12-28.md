@@ -50,6 +50,10 @@ With dependencies cached, run:
     cargo test -p ictl-daemon --locked --offline -- --test-threads=1
     cargo test -p ictl-device --locked --offline independent_ -- --nocapture --test-threads=1
 
+During branch CI, the repository-wide environment-name lint rejected three HEVC
+test-harness variables. Renamed those three test-only constants to the existing
+ICTL_TEST_ convention; the production candidate tree remains unchanged.
+
 The offline evidence does not prove physical delivery, physical speed, complete
 in-flight media/WDA or cached probe wire timing, or remote device cleanup.
 Before any release, review CI, then explicitly authorize separately staged

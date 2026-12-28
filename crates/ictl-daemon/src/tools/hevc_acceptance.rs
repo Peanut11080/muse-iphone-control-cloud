@@ -123,7 +123,7 @@ async fn decoder_lag_must_fail_closed_rather_than_reuse_a_desynced_mapping() {
 /// must return an error rather than silently serving the old picture.
 #[test]
 fn preview_respects_requested_maximum_age() {
-    const CHILD: &str = "ICTL_ROUND2_PREVIEW_CHILD";
+    const CHILD: &str = "ICTL_TEST_ROUND2_PREVIEW_CHILD";
     if std::env::var_os(CHILD).is_some() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let (feed,tx,_requests)=ScreenFeed::test_channel();
@@ -162,7 +162,7 @@ fn preview_respects_requested_maximum_age() {
 /// screenshot decision are real.
 #[test]
 fn idle_then_page_change_returns_fresh_image_and_counts_png_fallback() {
-    const CHILD: &str="ICTL_ROUND3_HEVC_PAGE_CHILD";
+    const CHILD: &str="ICTL_TEST_ROUND3_HEVC_PAGE_CHILD";
     if std::env::var_os(CHILD).is_some(){
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async{
             use crate::core::tests::test_daemon;
@@ -277,7 +277,7 @@ async fn faulted_session_must_not_reuse_fresh_orientation_frame() {
 /// packet timing differs from the ordinary idle/changed-page test.
 #[test]
 fn queued_old_page_falls_back_to_fresh_png_once() {
-    const CHILD: &str = "ICTL_ROUND4_OLD_PAGE_CHILD";
+    const CHILD: &str = "ICTL_TEST_ROUND4_OLD_PAGE_CHILD";
     if std::env::var_os(CHILD).is_some() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             use std::sync::atomic::AtomicUsize;
