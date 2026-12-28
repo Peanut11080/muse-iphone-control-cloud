@@ -3,10 +3,17 @@ on: [push, pull_request]
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libudev-dev
+      - name: Install test dependencies
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          apt_opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_opts[@]}" install -y ffmpeg pkg-config libudev-dev
       - run: cargo check --workspace
       - run: python3 tests/check_cargo_lock.py
       - run: python3 tests/check_regression_cases.py
@@ -24,6 +31,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg pkg-config libudev-dev
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          apt_opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update
+          sudo apt-get "${apt_opts[@]}" install -y ffmpeg pkg-config libudev-dev
       - name: Run daemon tests
         run: cargo test -p ictl-daemon --locked
