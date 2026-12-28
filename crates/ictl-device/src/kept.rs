@@ -371,7 +371,7 @@ impl Device {
     /// locked. The session is kept for the next time
     pub async fn passcode_locked(&self) -> Result<bool> {
         if crate::rp::enabled() && self.link() == crate::Link::Wifi {
-            return limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(30), crate::rp::passcode_locked()).await;
+            return limit(ictl_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), crate::rp::passcode_locked()).await;
         }
         self.query_kept_lockdown(
             async |client| client.get_value(Some("PasswordProtected"), None).await.ok()?.as_boolean(),
@@ -394,8 +394,10 @@ impl Device {
     /// lockdown session.
     pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
         if crate::rp::enabled() && self.link() == crate::Link::Wifi {
-            let mut springboard = crate::rp::service::<SpringBoardServicesClient>().await?;
-            let o = springboard.get_interface_orientation().await?;
+            let o = limit(ictl_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(3), async {
+                let mut springboard = crate::rp::service::<SpringBoardServicesClient>().await?;
+                Ok(springboard.get_interface_orientation().await?)
+            }).await?;
             return Ok(rotation_from_interface(o));
         }
         let o: InterfaceOrientation = query_kept(

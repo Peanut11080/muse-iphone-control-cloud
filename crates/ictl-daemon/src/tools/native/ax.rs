@@ -365,7 +365,7 @@ impl Daemon {
         g: &mut Inner,
         wait: Duration,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        self.with_ax_retry(g, true, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
+        self.with_ax_retry(g, false, AxAlertCall(wait)).await.map_err(AxRetryErr::into_read_error)
     }
 
     /// remoteAXService didn't answer or returned an empty tree: unless blocked by [`crate::core::AxRestartCooldown`]
@@ -979,12 +979,24 @@ impl Daemon {
     /// elements walked) or SpringBoard itself when SpringBoard is in front. Reports system alerts only; app-owned
     /// `UIAlertController` dialogs are reported by settle's `alert_note(&tree)`.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
-        let screen = self.ax_alert_snapshot(g, self.ax_wait()).await?;
-        let tree = self.snapshot_tree(g, &screen).await?;
-        Ok(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
-            Some(text) => (alert_msg(&text), Some(text)),
-            None => (String::new(), None),
-        })
+        // Best-effort after every action: a slow AX read must not add seconds to a tap that
+        // already landed (idle first tap measured 3.6-3.8s here). Bound the whole check;
+        // on timeout report no alert, as a failed check already does to the caller.
+        let t0 = Instant::now();
+        let check = async {
+            let screen = self.ax_alert_snapshot(g, Duration::from_secs(1)).await?;
+            let tree = self.snapshot_tree(g, &screen).await?;
+            Ok::<_, crate::error::Error>(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
+                Some(text) => (alert_msg(&text), Some(text)),
+                None => (String::new(), None),
+            })
+        };
+        let r = match tokio::time::timeout(Duration::from_millis(1200), check).await {
+            Ok(r) => r,
+            Err(_) => Ok((String::new(), None)),
+        };
+        tracing::info!("tap timing alert_check={}ms", t0.elapsed().as_millis());
+        r
     }
 }
 

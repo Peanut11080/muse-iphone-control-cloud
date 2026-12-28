@@ -21,7 +21,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use idevice::remote_pairing::{
     RemotePairingClient, RpPairingFile, RpPairingSocket, connect_tls_psk_tunnel_native_with_mtu,
@@ -101,6 +101,26 @@ fn log_err(step: &str, e: &DeviceError) {
     log(&format!("{step} FAILED: {e} [{e:?}]"));
 }
 
+/// Rebuild stage markers for latency alignment. Start markers matter most:
+/// when a caller deadline abandons the rebuild future, the last start
+/// marker names the stage that was still running. Logging only; no
+/// timeout or behaviour change.
+fn align_stage_start(stage: &str, total: Instant) -> Instant {
+    tracing::info!(
+        "align event=rebuild_stage_start stage={stage} total_elapsed_ms={}",
+        total.elapsed().as_millis()
+    );
+    Instant::now()
+}
+
+fn align_stage_end(stage: &str, total: Instant, stage_start: Instant) {
+    tracing::info!(
+        "align event=rebuild_stage_end stage={stage} elapsed_ms={} total_elapsed_ms={} outcome=ok",
+        stage_start.elapsed().as_millis(),
+        total.elapsed().as_millis()
+    );
+}
+
 /// Whether an already-paired RpPairingFile exists on disk: fully pinned, or
 /// a migrated legacy file (`alt_irk` + pinned peer identifier, no peer key —
 /// see the module docs). A legacy file with `alt_irk` alone also counts: it
@@ -146,7 +166,8 @@ async fn save(rpf: &RpPairingFile) -> Result<()> {
     Ok(())
 }
 
-async fn dial(addr: SocketAddr) -> Result<TcpStream> {
+async fn dial(addr: SocketAddr, stage: &str, total: Instant) -> Result<TcpStream> {
+    let stage_start = align_stage_start(stage, total);
     log(&format!("TCP connect to {addr} ..."));
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
@@ -156,6 +177,7 @@ async fn dial(addr: SocketAddr) -> Result<TcpStream> {
             DeviceError::from(e)
         })?;
     let _ = stream.set_nodelay(true);
+    align_stage_end(stage, total, stage_start);
     log(&format!("TCP connected to {addr}"));
     Ok(stream)
 }
@@ -170,9 +192,13 @@ fn create_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
+    let total = Instant::now();
+    tracing::info!("align event=rebuild_start kind=fresh_tunnel");
     // Serialize creation: first Pair-Setup can wait up to PAIR_TIMEOUT for consent on
     // the phone, and concurrent creators must not race two identities into the file.
+    let stage_start = align_stage_start("create_lock", total);
     let _guard = create_lock().lock().await;
+    align_stage_end("create_lock", total, stage_start);
     let addr = addr().ok_or(DeviceError::NotConnected)?;
     let (mut rpf, fresh) = load_or_generate().await?;
     let pinned = rpf.peer_public_key.is_some() && rpf.peer_identifier.is_some();
@@ -190,13 +216,14 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
         log_err("partial peer identity pin in pairing file, refusing", &e);
         return Err(e);
     }
-    let stream = dial(addr).await?;
+    let stream = dial(addr, "dial_control", total).await?;
     let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), &host_name());
     // Handshake gets its own short timeout: if the phone silently drops a
     // non-LAN control channel, fail in seconds with a named step instead of
     // sitting out the whole Pair-Setup consent budget.
     let attempt_verify = pinned || migratable;
     log(&format!("handshake (attemptPairVerify={attempt_verify}) ..."));
+    let stage_start = align_stage_start("handshake", total);
     tokio::time::timeout(VERIFY_TIMEOUT, rpc.handshake(attempt_verify))
         .await
         .map_err(|_| DeviceError::Timeout("RemotePairing handshake: no response from phone".into()))?
@@ -205,9 +232,11 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
             log_err("handshake", &e);
             e
         })?;
+    align_stage_end("handshake", total, stage_start);
     log("handshake OK");
     if pinned {
         log("Pair-Verify ...");
+        let stage_start = align_stage_start("pair_verify", total);
         tokio::time::timeout(VERIFY_TIMEOUT, rpc.validate_pairing(&mut rpf))
             .await
             .map_err(|_| DeviceError::Timeout("RemotePairing Pair-Verify".into()))?
@@ -216,9 +245,11 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
                 log_err("Pair-Verify", &e);
                 e
             })?;
+        align_stage_end("pair_verify", total, stage_start);
         log("Pair-Verify OK");
     } else if migratable {
         log("legacy pairing file (alt_irk, no pinned peer): Pair-Verify TOFU migration ...");
+        let stage_start = align_stage_start("pair_verify_tofu", total);
         let learned = tokio::time::timeout(VERIFY_TIMEOUT, rpc.validate_pairing_tofu(&mut rpf))
             .await
             .map_err(|_| DeviceError::Timeout("RemotePairing Pair-Verify (TOFU migration)".into()))?
@@ -227,6 +258,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
                 log_err("Pair-Verify TOFU migration", &e);
                 e
             })?;
+        align_stage_end("pair_verify_tofu", total, stage_start);
         log(&format!(
             "Pair-Verify TOFU migration OK: peer_identifier={} peer_public_key={} signature_verified={}",
             learned.peer_identifier,
@@ -245,6 +277,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
         }
     } else {
         log("no pinned pairing: Pair-Setup, waiting for consent on the phone (up to 180s; unlock it and accept if prompted)");
+        let stage_start = align_stage_start("pair_setup", total);
         tokio::time::timeout(PAIR_TIMEOUT, rpc.pair(&mut rpf, async || "000000".to_string()))
             .await
             .map_err(|_| {
@@ -257,6 +290,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
                 log_err("Pair-Setup", &e);
                 e
             })?;
+        align_stage_end("pair_setup", total, stage_start);
         log("Pair-Setup OK");
     }
     if !migratable && (fresh || !pinned) && !paired_on_disk() {
@@ -264,6 +298,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
         log(&format!("pairing file saved to {}", pairing_path().display()));
     }
     log("createListener ...");
+    let stage_start = align_stage_start("create_listener", total);
     let port = tokio::time::timeout(VERIFY_TIMEOUT, rpc.create_tcp_listener())
         .await
         .map_err(|_| DeviceError::Timeout("RemotePairing createListener".into()))?
@@ -272,11 +307,13 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
             log_err("createListener", &e);
             e
         })?;
+    align_stage_end("create_listener", total, stage_start);
     log(&format!("createListener OK: tunnel port {port}"));
     let key = rpc.encryption_key().to_vec();
     drop(rpc);
-    let tunnel_stream = dial(SocketAddr::new(addr.ip(), port)).await?;
+    let tunnel_stream = dial(SocketAddr::new(addr.ip(), port), "dial_tunnel", total).await?;
     log("TLS-PSK + CDTunnel ...");
+    let stage_start = align_stage_start("tls_psk_tunnel", total);
     let tunnel = tokio::time::timeout(
         VERIFY_TIMEOUT,
         connect_tls_psk_tunnel_native_with_mtu(tunnel_stream, &key, MTU),
@@ -288,6 +325,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
         log_err("TLS-PSK tunnel", &e);
         e
     })?;
+    align_stage_end("tls_psk_tunnel", total, stage_start);
     let client_ip: std::net::IpAddr = tunnel
         .info
         .client_address
@@ -303,6 +341,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
     let mut adapter = idevice::tcp::adapter::Adapter::new(Box::new(tunnel.into_inner()), client_ip, server_ip);
     adapter.set_mss((MTU as usize).min(8192).saturating_sub(60));
     let mut handle = adapter.to_async_handle();
+    let stage_start = align_stage_start("rsd_connect", total);
     let rsd_stream = tokio::time::timeout(VERIFY_TIMEOUT, handle.connect(rsd_port))
         .await
         .map_err(|_| DeviceError::Timeout("RemotePairing RSD connect".into()))?
@@ -311,6 +350,8 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
             log_err("RSD connect", &e);
             e
         })?;
+    align_stage_end("rsd_connect", total, stage_start);
+    let stage_start = align_stage_start("rsd_handshake", total);
     let handshake = tokio::time::timeout(VERIFY_TIMEOUT, RsdHandshake::new(rsd_stream))
         .await
         .map_err(|_| DeviceError::Timeout("RemotePairing RSD handshake".into()))?
@@ -323,6 +364,7 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
     // not authenticate a determined MITM (a fake endpoint can claim any
     // UDID), but it catches wrong-device/wrong-address contacts and gates
     // pinning a migrated peer identifier.
+    align_stage_end("rsd_handshake", total, stage_start);
     let rsd_udid = handshake
         .properties
         .get("UniqueDeviceID")
@@ -354,6 +396,10 @@ pub async fn fresh_tunnel() -> Result<(AdapterHandle, RsdHandshake)> {
             if rpf.peer_public_key.is_some() { "pinned" } else { "still absent" }
         ));
     }
+    tracing::info!(
+        "align event=rebuild_end kind=fresh_tunnel total_elapsed_ms={} outcome=ok",
+        total.elapsed().as_millis()
+    );
     log("RSD handshake OK: tunnel ready");
     Ok((handle, handshake))
 }

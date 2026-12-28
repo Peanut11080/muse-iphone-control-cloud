@@ -107,6 +107,7 @@ impl Daemon {
             Ok(p) => p,
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
             Err(e) => {
+                self.note_session_fault(g, &format!("hid paste failed: {e}"));
                 self.drop_tunnel(g).await;
                 return Err(Error::action(
                     Delivery::Unknown,

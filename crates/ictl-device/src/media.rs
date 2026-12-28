@@ -73,7 +73,7 @@ pub struct ScreenFrame {
 pub struct ScreenFeed {
     frames: broadcast::WeakSender<ScreenFrame>,
     keyframe: mpsc::UnboundedSender<()>,
-    last_key: Arc<std::sync::Mutex<Option<ScreenFrame>>>,
+    last_key: Arc<std::sync::Mutex<Option<(u64, ScreenFrame)>>>,
 }
 
 impl ScreenFeed {
@@ -87,6 +87,12 @@ impl ScreenFeed {
         let _ = self.keyframe.send(());
     }
     pub fn last_keyframe(&self) -> Option<ScreenFrame> {
+        self.last_keyframe_with_seq().map(|(_, f)| f)
+    }
+    /// Stored keyframe with a monotonic sequence (per media stream). Byte length
+    /// cannot identify a new keyframe: a changed picture can encode to the same
+    /// length, so callers waiting for a fresh frame must compare `seq`.
+    pub fn last_keyframe_with_seq(&self) -> Option<(u64, ScreenFrame)> {
         self.last_key.lock().ok().and_then(|g| g.clone())
     }
 }
@@ -103,7 +109,7 @@ fn receive(
     our_ssrc: u32,
     frames: broadcast::Sender<ScreenFrame>,
     mut keyframe: mpsc::UnboundedReceiver<()>,
-    last_key: Arc<std::sync::Mutex<Option<ScreenFrame>>>,
+    last_key: Arc<std::sync::Mutex<Option<(u64, ScreenFrame)>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pipe = VideoPipeline::new();
@@ -112,6 +118,7 @@ fn receive(
         let (mut media_ssrc, mut first_seq, mut last_seq) = (0u32, None::<u16>, 0u16);
         let (mut received, mut fir_seq) = (0u16, 0u8);
         let mut last_keyframe_ask = None::<Instant>;
+        let mut last_key_seq = 0u64;
         let mut keyframe_wanted = false;
         let start = Instant::now();
         let mut rctl = tokio::time::interval(Duration::from_millis(50));
@@ -143,7 +150,7 @@ fn receive(
                             let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
                         }
                         if let Some(f) = done.frame {
-                            if f.key { if let Ok(mut g)=last_key.lock() { *g=Some(f.clone()); } } let _ = frames.send(f);
+                            if f.key { last_key_seq+=1; if let Ok(mut g)=last_key.lock() { *g=Some((last_key_seq, f.clone())); } } let _ = frames.send(f);
                         }
                     }
                     if pipe.take_keyframe_wanted() {
@@ -163,7 +170,7 @@ fn receive(
                             let _ = video.send_to(device_port, build_frame_ack(our_ssrc, ts)).await;
                         }
                         if let Some(f) = done.frame {
-                            if f.key { if let Ok(mut g)=last_key.lock() { *g=Some(f.clone()); } } let _ = frames.send(f);
+                            if f.key { last_key_seq+=1; if let Ok(mut g)=last_key.lock() { *g=Some((last_key_seq, f.clone())); } } let _ = frames.send(f);
                         }
                     }
                     if pipe.take_keyframe_wanted() {

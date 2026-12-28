@@ -201,8 +201,8 @@ impl FeedDecoder {
     }
 
     fn spawn(feed: ScreenFeed) -> Option<Self> {
-        let ffmpeg = cached_ffmpeg()?;
-        let mut rx = feed.subscribe()?;
+        let Some(ffmpeg) = cached_ffmpeg() else { tracing::info!("latest_frame spawn: no ffmpeg"); return None };
+        let Some(mut rx) = feed.subscribe() else { tracing::info!("latest_frame spawn: feed stopped"); return None };
         // Ask for an IDR before spawning ffmpeg so the phone encodes it in parallel with process startup.
         feed.request_keyframe();
 
@@ -596,40 +596,95 @@ fn still_moving_msg(max: Duration) -> String {
     )
 }
 
-/// Latest-frame cache (env `ICTL_LATEST_FRAME=1`, default off): full-resolution JPEG
-/// decoded from the HEVC feed at 5 fps, one frame retained (cap 3 MiB), stamped with
-/// sequence + capture instant. Never holds `Daemon::inner`; tasks own only the feed
-/// subscription and ffmpeg pipes. Stale (>500 ms) or absent frames fall back to PNG.
+/// One decoded JPEG bound to its source frame: session generation, source
+/// sequence and source receive instant travel with the image, so frame age is
+/// measured from when the source frame arrived, never from decode completion,
+/// and a backlogged old frame can never be relabelled as new.
+#[derive(Clone)]
+pub(crate) struct LatestDecodedFrame {
+    pub generation: u64,
+    pub seq: u64,
+    pub received_at: Instant,
+    pub jpeg: Arc<Vec<u8>>,
+}
+impl LatestDecodedFrame {
+    pub fn age_ms(&self) -> u128 { self.received_at.elapsed().as_millis() }
+    /// Operation mode acceptance: same session generation and the source
+    /// frame arrived after this request started.
+    pub fn is_new_for(&self, generation: u64, request_started: Instant) -> bool {
+        self.generation == generation && self.received_at >= request_started
+    }
+}
+struct FrameMeta { seq: u64, received_at: Instant }
+
+/// Counters distinguishing PNG-fallback causes at wait timeout:
+/// no source frame arrived, source arrived but no JPEG was produced in
+/// time, or a JPEG was produced but rejected by the freshness check.
+#[derive(Default)]
+struct LatestDiag {
+    src_frames: std::sync::atomic::AtomicU64,
+    src_keyframes: std::sync::atomic::AtomicU64,
+    decoded: std::sync::atomic::AtomicU64,
+    last_src_at: Mutex<Option<Instant>>,
+    last_decoded_src_at: Mutex<Option<Instant>>,
+}
+
 pub(crate) struct LatestFrameCache {
     feed: ScreenFeed,
-    slot: watch::Receiver<Option<(u64, Instant, Arc<Vec<u8>>)>>,
+    generation: u64,
+    slot: watch::Receiver<Option<LatestDecodedFrame>>,
+    diag: Arc<LatestDiag>,
+    metas: Arc<Mutex<VecDeque<FrameMeta>>>,
+    // Retained for the cache's whole life: dropping the child would let
+    // kill_on_drop kill ffmpeg the moment spawn() returned (the bug that
+    // left this cache permanently empty). On drop, tasks abort and
+    // kill_on_drop terminates + reaps ffmpeg.
+    _child: tokio::process::Child,
     _writer: AbortOnDrop,
     _reader: AbortOnDrop,
     _stderr: AbortOnDrop,
+}
+/// How long a screenshot waits for a genuinely new frame before PNG fallback.
+const KEYFRAME_WAIT: Duration = Duration::from_millis(2000);
+pub(crate) fn keyframe_is_new(before: Option<u64>, after: u64) -> bool {
+    before.is_none_or(|b| after > b)
 }
 pub(crate) fn latest_frame_enabled() -> bool {
     std::env::var(ictl_protocol::env::LATEST_FRAME).is_ok_and(|v| v == "1")
 }
 impl LatestFrameCache {
     pub(crate) fn spawn(feed: ScreenFeed) -> Option<Self> {
-        let ffmpeg = cached_ffmpeg()?;
-        let mut rx = feed.subscribe()?;
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let Some(ffmpeg) = cached_ffmpeg() else { tracing::info!("latest_frame spawn: no ffmpeg"); return None };
+        let Some(mut rx) = feed.subscribe() else { tracing::info!("latest_frame spawn: feed stopped"); return None };
+        // Decoder startup only: one IDR request so ffmpeg can start. Healthy
+        // continuous decoding does not ask per screenshot; recovery after
+        // lag/drop asks again in the writer loop.
         feed.request_keyframe();
-        let args = ["-hide_banner","-loglevel","error","-nostats","-fflags","nobuffer+flush_packets","-probesize","32768","-analyzeduration","0","-flags","low_delay","-threads","1","-f","hevc","-i","pipe:0","-vsync","vfr","-q:v","3","-f","mjpeg","-flush_packets","1","pipe:1"];
-        let PipedFfmpeg { child: _c, mut stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, &args).ok()?;
+        let args = ["-hide_banner","-loglevel","error","-nostats","-probesize","32768","-analyzeduration","0","-flags","low_delay","-threads","1","-f","hevc","-i","pipe:0","-fps_mode","passthrough","-q:v","3","-f","mjpeg","-flush_packets","1","pipe:1"];
+        let PipedFfmpeg { child, mut stdin, mut stdout, stderr } = PipedFfmpeg::spawn(ffmpeg, &args).ok()?;
         let (tx, slot) = watch::channel(None);
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(2)));
         let _stderr = AbortOnDrop(tokio::spawn(drain_stderr(stderr, "latest_frame ffmpeg", tail, 20)));
-        let counters = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)));
-        let wc = Arc::clone(&counters);
+        // Source metas in write order; reader pops one per decoded JPEG
+        // (passthrough fps keeps 1:1), binding image to source frame.
+        let metas: Arc<Mutex<VecDeque<FrameMeta>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let diag = Arc::new(LatestDiag::default());
+        let diag_w = Arc::clone(&diag);
+        let diag_r = Arc::clone(&diag);
+        let metas_w = Arc::clone(&metas);
         let feed_w = feed.clone();
         let _writer = AbortOnDrop(tokio::spawn(async move { let feed = feed_w;
             let mut need_key = true;
+            let mut seq = 0u64;
             if let Some(kf) = feed.last_keyframe() {
-                tracing::debug!("latest_frame replay stored keyframe bytes={}", kf.data.len());
+                // Replay is decoder warm-up only; its meta is stamped in the
+                // past so it can never pass operation-mode newness.
+                seq += 1;
+                metas_w.lock().unwrap().push_back(FrameMeta { seq, received_at: Instant::now() - Duration::from_secs(3600) });
                 if ictl_video::hevc::write_frame(&mut stdin, &kf.data).await.is_ok() { need_key = false; }
             }
-            let t0 = Instant::now();
             let mut last_key_req = Instant::now();
             loop {
                 let recv = if need_key {
@@ -640,35 +695,31 @@ impl LatestFrameCache {
                 } else { rx.recv().await };
                 match recv {
                     Ok(frame) => {
-                        wc.0.fetch_add(1, Ordering::Relaxed);
-                        wc.1.fetch_add(frame.data.len(), Ordering::Relaxed);
-                        if wc.0.load(Ordering::Relaxed) % 60 == 1 {
-                            let mut hist = [0usize; 64];
-                            let d = &frame.data[..];
-                            let mut i = 0;
-                            while i + 4 < d.len() {
-                                if d[i]==0 && d[i+1]==0 && d[i+2]==0 && d[i+3]==1 { hist[((d[i+4]>>1)&0x3f) as usize]+=1; i+=4; } else { i+=1; }
-                            }
-                            tracing::debug!("latest_frame nal_hist frame_bytes={} vps={} sps={} pps={} idr={} cra={} bla={} trail={}", d.len(), hist[32], hist[33], hist[34], hist[19]+hist[20], hist[21], hist[16]+hist[17]+hist[18], hist[0]+hist[1]);
+                        let received_at = Instant::now();
+                        diag_w.src_frames.fetch_add(1, Ordering::Relaxed);
+                        if frame.key { diag_w.src_keyframes.fetch_add(1, Ordering::Relaxed); }
+                        *diag_w.last_src_at.lock().unwrap() = Some(received_at);
+                        if need_key && !frame.key {
+                            if last_key_req.elapsed() > Duration::from_millis(300) { feed.request_keyframe(); last_key_req = Instant::now(); }
+                            continue; // undecodable without IDR; don't queue meta
                         }
-                        if frame.key { wc.2.fetch_add(1, Ordering::Relaxed); }
-                        if wc.0.load(Ordering::Relaxed) % 30 == 1 {
-                            tracing::debug!("latest_frame diag t={}ms rx_frames={} rx_bytes={} keyframes={} written={}", t0.elapsed().as_millis(), wc.0.load(Ordering::Relaxed), wc.1.load(Ordering::Relaxed), wc.2.load(Ordering::Relaxed), wc.3.load(Ordering::Relaxed));
-                        }
-                        if need_key && !frame.key && last_key_req.elapsed() > Duration::from_millis(300) { feed.request_keyframe(); last_key_req = Instant::now(); }
                         need_key = false;
+                        seq += 1;
+                        { let mut q = metas_w.lock().unwrap();
+                          if q.len() > 240 { q.clear(); need_key = true; feed.request_keyframe(); continue; }
+                          q.push_back(FrameMeta { seq, received_at }); }
                         if ictl_video::hevc::write_frame(&mut stdin, &frame.data).await.is_err() { break; }
-                        wc.3.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(RecvError::Lagged(_)) => { need_key = true; feed.request_keyframe(); }
+                    Err(RecvError::Lagged(_)) => { need_key = true; metas_w.lock().unwrap().clear(); feed.request_keyframe(); }
                     Err(RecvError::Closed) => break,
                 }
             }
         }));
+        let metas_r = Arc::clone(&metas);
         let _reader = AbortOnDrop(tokio::spawn(async move {
+            let metas = metas_r;
             let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
             let mut chunk = [0u8; 65536];
-            let mut seq = 0u64;
             loop {
                 match stdout.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
@@ -678,49 +729,76 @@ impl LatestFrameCache {
                         while let Some(end) = find_jpeg_end(&buf) {
                             let frame: Vec<u8> = buf.drain(..end).collect();
                             if frame.starts_with(&[0xFF, 0xD8]) {
-                                seq += 1;
-                                tracing::debug!("latest_frame decoded seq={seq} bytes={}", frame.len());
-                                let _ = tx.send(Some((seq, Instant::now(), Arc::new(frame))));
+                                if let Some(meta) = metas.lock().unwrap().pop_front() {
+                                    diag_r.decoded.fetch_add(1, Ordering::Relaxed);
+                                    *diag_r.last_decoded_src_at.lock().unwrap() = Some(meta.received_at);
+                                    tracing::debug!("latest_frame decoded gen={generation} seq={} age={}ms bytes={}", meta.seq, meta.received_at.elapsed().as_millis(), frame.len());
+                                    let _ = tx.send(Some(LatestDecodedFrame { generation, seq: meta.seq, received_at: meta.received_at, jpeg: Arc::new(frame) }));
+                                }
                             }
                         }
                     }
                 }
             }
         }));
-        tracing::debug!("latest_frame cache started (5 fps, q3, cap 3MiB)");
-        Some(Self { feed, slot, _writer, _reader, _stderr })
+        tracing::debug!("latest_frame cache started gen={generation}");
+        Some(Self { feed, generation, slot, diag, metas, _child: child, _writer, _reader, _stderr })
     }
-    /// Fresh frame (age <= 500 ms) as (seq, age_ms, jpeg); None => caller uses PNG.
-    pub(crate) async fn decode_last_key(&self) -> Option<Vec<u8>> {
-        let before = self.feed.last_keyframe().map(|f| f.data.len());
-        self.feed.request_keyframe();
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.feed.last_keyframe().map(|f| f.data.len()) != before { break; }
+    pub(crate) fn generation(&self) -> u64 { self.generation }
+    /// Operation mode: wait (existing budget, not extended) for a frame from
+    /// this session whose source arrived after `request_started`. No IDR is
+    /// requested here; healthy decoding is continuous. None => caller must
+    /// re-capture PNG bypassing caches.
+    pub(crate) async fn wait_new_frame(&self, request_started: Instant) -> Option<LatestDecodedFrame> {
+        let deadline = request_started + KEYFRAME_WAIT;
+        let src0 = self.diag.src_frames.load(Ordering::Relaxed);
+        let dec0 = self.diag.decoded.load(Ordering::Relaxed);
+        let mut last_ask = request_started;
+        loop {
+            if let Some(f) = self.slot.borrow().clone() {
+                if f.is_new_for(self.generation, request_started) { return Some(f); }
+            }
+            if Instant::now() >= deadline {
+                let src_delta = self.diag.src_frames.load(Ordering::Relaxed) - src0;
+                let dec_delta = self.diag.decoded.load(Ordering::Relaxed) - dec0;
+                let last_dec_src = *self.diag.last_decoded_src_at.lock().unwrap();
+                // Classify: no source frame at all / source arrived but no
+                // JPEG produced / JPEG produced but its source predates the
+                // request (freshness rejection, decoder backlog).
+                let cause = if src_delta == 0 {
+                    "no_source_frame"
+                } else if dec_delta == 0 {
+                    "no_jpeg_produced"
+                } else if last_dec_src.is_some_and(|t| t < request_started) {
+                    "freshness_rejected_backlog"
+                } else {
+                    "other"
+                };
+                tracing::info!(
+                    "screenshot no new HEVC frame within {}ms gen={} cause={} src_delta={} dec_delta={} metas_pending={} slot_seq={:?}; re-capturing PNG",
+                    KEYFRAME_WAIT.as_millis(), self.generation, cause, src_delta, dec_delta,
+                    self.metas.lock().unwrap().len(),
+                    self.slot.borrow().as_ref().map(|f| f.seq)
+                );
+                return None;
+            }
+            // Evidence (2026-12-25 isolation): PNG fallbacks are dominated by
+            // no_source_frame — on a static screen the device sends no new
+            // frames at all, so waiting alone can never produce a fresh
+            // frame. Elicit one IDR via PLI/FIR (paced in media.rs) only
+            // when no source frame has arrived; healthy flowing streams
+            // are not asked. Freshness rules unchanged.
+            if self.diag.src_frames.load(Ordering::Relaxed) == src0
+                && last_ask.elapsed() >= Duration::from_millis(300)
+            {
+                self.feed.request_keyframe();
+                last_ask = Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let kf = self.feed.last_keyframe()?;
-        let ffmpeg = cached_ffmpeg()?.to_path_buf();
-        let data = kf.data.clone();
-        tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Write};
-            let mut child = std::process::Command::new(ffmpeg)
-                .args(["-hide_banner","-loglevel","error","-f","hevc","-i","pipe:0","-frames:v","1","-vf","scale=iw/2:ih/2","-q:v","4","-f","mjpeg","pipe:1"])
-                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
-                .spawn().ok()?;
-            let mut stdin = child.stdin.take()?;
-            let _ = stdin.write_all(&data);
-            drop(stdin);
-            let mut out = Vec::new();
-            child.stdout.take()?.read_to_end(&mut out).ok()?;
-            let _ = child.wait();
-            (out.starts_with(&[0xFF,0xD8])).then_some(out)
-        }).await.ok().flatten()
     }
-    pub(crate) fn fresh(&self) -> Option<(u64, u128, Arc<Vec<u8>>)> {
-        let cur = self.slot.borrow().clone()?;
-        let age = cur.1.elapsed();
-        (age <= Duration::from_millis(500)).then(|| (cur.0, age.as_millis(), cur.2))
-    }
+    /// Preview mode only: latest decoded frame however old, age annotated by caller.
+    pub(crate) fn preview(&self) -> Option<LatestDecodedFrame> { self.slot.borrow().clone() }
 }
 fn find_jpeg_end(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == [0xFF, 0xD9]).map(|i| i + 2)
@@ -728,6 +806,31 @@ fn find_jpeg_end(buf: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyframe_newness_uses_seq_not_length() {
+        // Same byte length, changed picture: seq advanced => new (length check missed this).
+        assert!(super::keyframe_is_new(Some(7), 8));
+        // Stored frame unchanged (static screen, PLI unanswered): never new,
+        // so wait_new_frame times out to PNG instead of returning the old frame.
+        assert!(!super::keyframe_is_new(Some(7), 7));
+        assert!(super::keyframe_is_new(None, 1));
+    }
+
+    #[test]
+    fn operation_mode_rejects_old_session_and_pre_request_frames() {
+        let t0 = Instant::now();
+        let mk = |generation, received_at| super::LatestDecodedFrame { generation, seq: 1, received_at, jpeg: Arc::new(vec![0xFF,0xD8]) };
+        // Backlogged frame received before the request: never new, however
+        // recently it finished decoding.
+        assert!(!mk(3, t0 - Duration::from_millis(10)).is_new_for(3, t0));
+        // Previous session generation: never new.
+        assert!(!mk(2, t0 + Duration::from_millis(10)).is_new_for(3, t0));
+        // Current session, source arrived after request: new.
+        assert!(mk(3, t0 + Duration::from_millis(10)).is_new_for(3, t0));
+        // Age is from source receive time.
+        assert!(mk(3, t0 - Duration::from_millis(800)).age_ms() >= 800);
+    }
+
     #[test]
     fn jpeg_end_and_stale_frame_rejected() {
         assert_eq!(super::find_jpeg_end(&[0xFF,0xD8,1,0xFF,0xD9,9]), Some(5));
