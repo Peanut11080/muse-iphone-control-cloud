@@ -366,7 +366,7 @@ async fn login_gate(
         && let Some(t) = head.query("token")
     {
         return Err(Box::new(match a.try_token(&t) {
-            Verdict::Ok(w) => logged_in(a, &w.name, secure),
+            Verdict::Ok(w) => logged_in(a, &w, secure),
             v => login_page(a, v),
         }));
     }
@@ -393,7 +393,7 @@ async fn login_gate(
         };
         return Err(Box::new(
             match auth::form_token(&form).filter(|t| !t.trim().is_empty()).map(|t| a.try_token(&t)) {
-                Some(Verdict::Ok(w)) => logged_in(a, &w.name, secure),
+                Some(Verdict::Ok(w)) => logged_in(a, &w, secure),
                 Some(v) => login_page(a, v),
                 None => login_page(a, Verdict::Missing),
             },
@@ -436,8 +436,11 @@ async fn login_gate(
 }
 
 /// Logged in: a session cookie, and the page without the token in its address (and history)
-fn logged_in(a: &auth::Auth, name: &str, secure: bool) -> Reply {
-    reply_with(303, "text/plain", "", &[("Location", "/"), ("Set-Cookie", &a.set_cookie(name, secure))])
+fn logged_in(a: &auth::Auth, who: &auth::Who, secure: bool) -> Reply {
+    let Some(cookie) = a.login_cookie(who, secure) else {
+        return login_page(a, auth::Verdict::Missing);
+    };
+    reply_with(303, "text/plain", "", &[("Location", "/"), ("Set-Cookie", &cookie)])
 }
 
 /// The login page, saying why the last try failed.
