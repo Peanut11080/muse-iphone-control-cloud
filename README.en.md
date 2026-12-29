@@ -1,10 +1,46 @@
-# muse-iphone-control-cloud
+<div align="center">
 
-**Let Muse AI control a real iPhone through a cloud server — no computer left running.**
+# Muse iPhone Control Cloud
 
-[中文](README.md) | [Deployment](docs/DEPLOYMENT.md) | [Upstream](docs/UPSTREAM.md)
+**Give your AI agent a real iPhone. No always-on computer required.**
+
+Cloud-hosted · No jailbreak · MCP integration
+
+![Rust](https://img.shields.io/badge/Rust-000000?logo=rust) ![MCP](https://img.shields.io/badge/Protocol-MCP-blue) ![Tailscale](https://img.shields.io/badge/Network-Tailscale-242424) ![MIT](https://img.shields.io/badge/License-MIT-green)
+
+[中文](README.md) · [Deployment](docs/DEPLOYMENT.md) · [Security](SECURITY.md)
+
+</div>
+
+## Why this project?
 
 Adapted from the open-source [iphone-control](https://github.com/Derrors/iphone-control) (0.5.3): the control daemon runs on an always-on VPS, reaches the iPhone over a Tailscale private network, and Muse calls it via MCP. No always-on personal computer, no extra hardware, no developer-signing renewal.
+
+## Features
+
+- Always-on cloud service after initial pairing.
+- Real-device interaction: screenshots, UI elements, taps, swipes and app launching.
+- HEVC screenshots with automatic PNG fallback.
+- Lightweight: verified on a 1-core, 1 GB VPS.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A[Muse AI] -->|SSH / MCP stdio| B[Cloud VPS]
+    B --> C[iphone-control daemon]
+    C -->|Tailscale / Pair-Verify| D[Real iPhone]
+```
+
+## Quick start
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+```bash
+git clone https://github.com/Peanut11080/muse-iphone-control-cloud.git
+cd muse-iphone-control-cloud
+./install.sh
+```
 
 ## Core differences
 
@@ -52,16 +88,6 @@ Human confirmation for sensitive actions (send/pay/delete) is a Muse-side conver
 
 A low-spec VPS suffices (verified: 1 core / 1 GB), roughly RMB 100+ per year; Tailscale free tier works; no extra hardware. Actual prices vary by provider and region.
 
-## Quick start
-
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-
-```bash
-git clone https://github.com/Peanut11080/muse-iphone-control-cloud.git
-cd muse-iphone-control-cloud
-./install.sh
-```
-
 ## Known limitations
 
 - Wi-Fi required; cellular unsupported.
@@ -72,3 +98,11 @@ cd muse-iphone-control-cloud
 ## Attribution
 
 Upstream iphone-control (MIT), base commit `300074b`. Changes listed in [docs/UPSTREAM.md](docs/UPSTREAM.md). Vendored components keep their own licenses.
+
+## Roadmap
+
+- Improve cold-start and accessibility latency.
+- Continue validating reconnection and real-device reliability.
+- Explore least-privilege operation and broader compatibility.
+
+[Issues](../../issues) are welcome; never include keys or device identifiers.

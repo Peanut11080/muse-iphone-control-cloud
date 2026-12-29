@@ -1,10 +1,46 @@
-# muse-iphone-control-cloud
+<div align="center">
 
-**让 Muse AI 通过云服务器远程控制 iPhone，电脑关机也能用。**
+# Muse iPhone Control Cloud
 
-[English](README.en.md) | [部署文档](docs/DEPLOYMENT.md) | [上游归属](docs/UPSTREAM.md)
+**让 AI 操作你的真实 iPhone，电脑关机也能用。**
+
+云端常驻 · 无需越狱 · MCP 接入
+
+![Rust](https://img.shields.io/badge/Rust-000000?logo=rust) ![MCP](https://img.shields.io/badge/Protocol-MCP-blue) ![Tailscale](https://img.shields.io/badge/Network-Tailscale-242424) ![MIT](https://img.shields.io/badge/License-MIT-green)
+
+[English](README.en.md) · [部署指南](docs/DEPLOYMENT.md) · [安全说明](SECURITY.md)
+
+</div>
+
+## 为什么选择它？
 
 基于开源项目 [iphone-control](https://github.com/Derrors/iphone-control)（0.5.3）改造：控制服务常驻云 VPS，经 Tailscale 私有网络连接 iPhone，Muse 通过 MCP 调用。不需要个人电脑持续开机，不需要额外硬件，不需要开发者签名续期。
+
+## 核心功能
+
+- 云端常驻：首次配对后无需电脑持续开机。
+- 真实设备交互：截图、读取界面元素、点击、滑动、打开 App。
+- HEVC 截图加速，失败自动回退 PNG。
+- 低成本：已验证 1 核 1GB VPS。
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    A[Muse AI] -->|SSH / MCP stdio| B[Cloud VPS]
+    B --> C[iphone-control daemon]
+    C -->|Tailscale / Pair-Verify| D[Real iPhone]
+```
+
+## 快速开始
+
+完整步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。简要：
+
+```bash
+git clone https://github.com/Peanut11080/muse-iphone-control-cloud.git
+cd muse-iphone-control-cloud
+./install.sh   # 检查依赖后源码构建并安装到 /usr/bin/iphone-control
+```
 
 ## 核心差异
 
@@ -54,16 +90,6 @@
 
 低配 VPS 即可（实测 1 核 1GB），参考成本一年一百多元人民币；Tailscale 免费方案可用；无额外硬件。实际价格取决于服务商与地区。
 
-## 快速开始
-
-完整步骤见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。简要：
-
-```bash
-git clone https://github.com/Peanut11080/muse-iphone-control-cloud.git
-cd muse-iphone-control-cloud
-./install.sh   # 检查依赖后源码构建并安装到 /usr/bin/iphone-control
-```
-
 ## 已知局限
 
 - 必须 Wi-Fi，蜂窝网络不可用。
@@ -74,3 +100,11 @@ cd muse-iphone-control-cloud
 ## 归属
 
 上游 iphone-control（MIT），基准 commit `300074b`，本项目修改清单见 [docs/UPSTREAM.md](docs/UPSTREAM.md)。vendor/ 内组件保留各自许可证。
+
+## 后续方向
+
+- 改善冷启动与无障碍操作延迟。
+- 持续验证断线恢复与真实设备可靠性。
+- 探索低权限运行与更多设备兼容性。
+
+欢迎提交 [Issues](../../issues)，请勿附带密钥或设备标识。
