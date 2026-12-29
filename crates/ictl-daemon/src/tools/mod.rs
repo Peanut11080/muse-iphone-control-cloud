@@ -33,6 +33,44 @@ use crate::protocol::{Response, TouchPhase};
 use observe::*;
 pub(crate) use observe::{Repeats, Seen};
 
+/// Diagnostic-only stage timer: a dropped async future still reports the last unfinished stage.
+struct AxDiagStage {
+    stage: &'static str,
+    attempt: Option<(u32, bool)>,
+    started: tokio::time::Instant,
+    outcome: &'static str,
+}
+
+impl AxDiagStage {
+    fn new(stage: &'static str) -> Self {
+        Self { stage, attempt: None, started: tokio::time::Instant::now(), outcome: "cancel" }
+    }
+
+    fn attempt(number: u32, confirming: bool) -> Self {
+        let mut stage = Self::new("retry_attempt");
+        stage.attempt = Some((number, confirming));
+        stage
+    }
+
+    fn finish(mut self, outcome: &'static str) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for AxDiagStage {
+    fn drop(&mut self) {
+        let elapsed_ms = self.started.elapsed().as_millis();
+        if let Some((number, confirming)) = self.attempt {
+            tracing::info!(
+                "ax_diag attempt={} confirming={} stage={} outcome={} elapsed_ms={}",
+                number, confirming, self.stage, self.outcome, elapsed_ms
+            );
+        } else {
+            tracing::info!("ax_diag stage={} outcome={} elapsed_ms={}", self.stage, self.outcome, elapsed_ms);
+        }
+    }
+}
+
 /// 锁屏后至少等这么久再自动解锁：锁屏过渡没走完就唤醒，WDA 第一下上滑卡约 16 秒后报 `point.x != INFINITY`
 pub(crate) const LOCK_SETTLE: Duration = Duration::from_secs(3);
 /// Short TTL for recently confirmed unlocked state (cleared immediately on lock, reconnect, or check error)
@@ -66,12 +104,37 @@ const PNG_FETCH_TIMEOUT: Duration = Duration::from_secs(9);
 /// one remaining budget, never re-timed. 13s leaves room for a ~3s tap
 /// plus image processing inside the 20s round bound; a normal PNG
 /// (2s frame wait + up to 7.7s fetch) still fits.
-const SCREENSHOT_DEADLINE: Duration = Duration::from_secs(13);
+pub(crate) const SCREENSHOT_DEADLINE: Duration = Duration::from_secs(13);
 /// A retry (shared recovery + fresh capture) only starts when the
 /// remaining budget can still hold a normal PNG fetch.
 const PNG_MIN_RETRY_REMAINING: Duration = Duration::from_secs(6);
 fn screenshot_remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
+}
+/// The screenshot deadline runs from when the request arrived
+/// (`queued_at`), not from when it finally got the device lock:
+/// queueing behind a supervision round (attach + developer-mode +
+/// preparing) otherwise sits outside the budget entirely -- a
+/// measured cold screenshot queued 10.2 s, then spent a fresh 13 s
+/// budget, for 20.6 s end to end.
+pub(crate) fn screenshot_deadline_from(queued_at: Instant) -> Instant {
+    queued_at + SCREENSHOT_DEADLINE
+}
+/// Exhausted screenshot budget: refuse before any capture/cache path.
+/// A zero-duration `timeout` still polls a ready future once, so every
+/// stage must check this explicitly instead of relying on timeout(0).
+pub(crate) fn screenshot_deadline_error() -> Error {
+    ictl_l10n::tr!(
+        "截图截止已到（排队或查锁屏超时），未开始抓图",
+        "Screenshot deadline exceeded before capture (queueing or lock probe)"
+    )
+    .into()
+}
+fn screenshot_check_deadline(deadline: Instant) -> crate::error::Result<()> {
+    if screenshot_remaining(deadline).is_zero() {
+        return Err(screenshot_deadline_error());
+    }
+    Ok(())
 }
 /// Per-attempt fetch cap: the 9s unresponsive cap, further bounded by
 /// whatever is left of the screenshot deadline.
@@ -1671,7 +1734,17 @@ impl Daemon {
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
     ) -> crate::error::Result<Response> {
-        let result = self.screenshot_inner(g, region, max_age).await;
+        self.screenshot_queued(g, region, max_age, Instant::now()).await
+    }
+
+    pub(crate) async fn screenshot_queued(
+        &self,
+        g: &mut Inner,
+        region: Option<(f64, f64, f64, f64)>,
+        max_age: Duration,
+        queued_at: Instant,
+    ) -> crate::error::Result<Response> {
+        let result = self.screenshot_inner(g, region, max_age, queued_at).await;
         // Request boundary: a PNG that never returned may have led
         // the shared recovery and left its failure recorded. That
         // failure was already reported to this screenshot's caller
@@ -1701,10 +1774,34 @@ impl Daemon {
         g: &mut Inner,
         region: Option<(f64, f64, f64, f64)>,
         max_age: Duration,
+        queued_at: Instant,
     ) -> crate::error::Result<Response> {
-        // Hard deadline from entry; every stage below draws from it.
-        let deadline = Instant::now() + SCREENSHOT_DEADLINE;
-        self.ensure_unlocked(g).await?;
+        // Hard deadline from request arrival; queueing for the device
+        // lock and the lock probe below both draw from it.
+        let deadline = screenshot_deadline_from(queued_at);
+        tracing::info!(
+            "align event=screenshot_start queued_ms={} remaining_ms={}",
+            queued_at.elapsed().as_millis(),
+            screenshot_remaining(deadline).as_millis()
+        );
+        screenshot_check_deadline(deadline)?;
+        let unlock_started = Instant::now();
+        match tokio::time::timeout(screenshot_remaining(deadline), self.ensure_unlocked(g)).await {
+            Ok(r) => r?,
+            Err(_) => {
+                tracing::info!(
+                    "align event=screenshot_ensure_unlocked elapsed_ms={} outcome=deadline",
+                    unlock_started.elapsed().as_millis()
+                );
+                return Err(screenshot_deadline_error());
+            }
+        }
+        screenshot_check_deadline(deadline)?;
+        tracing::info!(
+            "align event=screenshot_ensure_unlocked elapsed_ms={} outcome=ok remaining_ms={}",
+            unlock_started.elapsed().as_millis(),
+            screenshot_remaining(deadline).as_millis()
+        );
         // Latest-frame cache (env-gated, default off): fresh HEVC frame beats PNG;
         // any miss/staleness falls through to the unchanged PNG path below.
         let mut force_png = false;
@@ -1727,33 +1824,20 @@ impl Daemon {
                         g.session.hid.latest_frame = feed_settle::LatestFrameCache::spawn(feed);
                     }
                     if g.session.hid.latest_frame.is_none() {
-                        // No feed, or spawn failed (media stopped / no ffmpeg):
-                        // restart HID once so subscribe + initial IDR can work.
-                        // This restart is the fault epoch's one session rebuild
-                        // (see claim_recovery): if it fails, the PNG fallback
-                        // below surfaces the recorded failure explicitly
-                        // instead of rebuilding the tunnel a second time; if
-                        // it succeeds, only a new-generation frame or a fresh
-                        // PNG from the rebuilt session is returned, never an
-                        // old frame.
-                        tracing::info!("screenshot latest_frame spawn unavailable, restarting HID (single session recovery)");
-                        crate::core::close_hid(g).await;
-                        // Bounded by the same deadline: this restart is led
-                        // by this screenshot on the serialized lane, so
-                        // stopping the wait cancels no other request's
-                        // shared recovery; the epoch records the failure
-                        // and the PNG path errors explicitly.
-                        let restart = tokio::time::timeout(screenshot_remaining(deadline), self.hid(g)).await;
-                        match restart.unwrap_or_else(|_| Err(ictl_l10n::tr!("截图总预算内 HID 重启未完成", "HID restart did not finish within the screenshot deadline").into())) {
-                            Ok(h) => {
-                                if let Some(feed) = h.screen_feed() {
-                                    g.session.hid.latest_frame = feed_settle::LatestFrameCache::spawn(feed);
-                                }
-                            }
-                            Err(e) => {
-                                tracing::info!("screenshot latest_frame HID restart failed: {e}; PNG fallback will report the recorded recovery failure without rebuilding again");
-                            }
-                        }
+                        // Decoupled: a screenshot must not restart HID just
+                        // to obtain an HEVC feed. HID open (media +
+                        // universalhid/indigo + surface listing) can eat
+                        // the whole screenshot deadline, and its recorded
+                        // recovery failure then blocks the PNG fallback
+                        // (AlreadyFailed / zero budget) even though PNG
+                        // only needs the tunnel + screencaptureservice.
+                        // Reuse an already-open HID feed above; otherwise
+                        // fall through to PNG on the tunnel. Authentication
+                        // (open_tunnel Pair-Verify), lease checks
+                        // (screenshot_png) and orientation guards are
+                        // unchanged; no input is sent here. The next tap
+                        // opens HID and later screenshots reuse its feed.
+                        tracing::info!("screenshot latest_frame unavailable, PNG only (no HID restart)");
                     }
                     session_ms = session_started.elapsed().as_millis();
                 }
@@ -1778,6 +1862,7 @@ impl Daemon {
                 None => None,
             };
             if let Some(f) = frame {
+                screenshot_check_deadline(deadline)?;
                 tracing::info!("screenshot via latest_frame gen={} seq={} age={}ms bytes={} session={session_ms}ms total={}ms", f.generation, f.seq, f.age_ms(), f.jpeg.len(), total_started.elapsed().as_millis());
                 return Ok(Response::image(
                     base64::engine::general_purpose::STANDARD.encode(&*f.jpeg),
@@ -1792,18 +1877,30 @@ impl Daemon {
         }
         if !force_png {
         if let Some((shot, age)) = reusable_shot(&g.cache.screenshot, max_age, g.dev.unlocked.is_some()) {
+            screenshot_check_deadline(deadline)?;
             let (img, thumb, png_len, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.png_len, shot.via);
             if via == "WDA" {
-                self.sample_display(g, false).await;
+                // Display sampling is preflight only; bound it by the same
+                // budget and never let it resurrect an expired request.
+                let _ = tokio::time::timeout(screenshot_remaining(deadline), self.sample_display(g, false)).await;
+                screenshot_check_deadline(deadline)?;
             }
-            let screen = self.screen(g).await?;
+            let screen = tokio::time::timeout(screenshot_remaining(deadline), self.screen(g))
+                .await
+                .map_err(|_| screenshot_deadline_error())??;
+            screenshot_check_deadline(deadline)?;
             let lang = ictl_l10n::lang();
             let processed = Instant::now();
-            let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
-                ictl_l10n::with_lang(lang, || imaging::answer_decoded(&img, screen, region, via))
-            })
+            let (jpeg, caption, geometry) = tokio::time::timeout(
+                screenshot_remaining(deadline),
+                tokio::task::spawn_blocking(move || {
+                    ictl_l10n::with_lang(lang, || imaging::answer_decoded(&img, screen, region, via))
+                }),
+            )
             .await
+            .map_err(|_| screenshot_deadline_error())?
             .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
+            screenshot_check_deadline(deadline)?;
             tracing::debug!(
                 "screenshot via {via} (cached, age {} ms): {png_len} bytes of PNG, processed in {} ms",
                 age.as_millis(),
@@ -1817,6 +1914,7 @@ impl Daemon {
             ));
         }
         }
+        screenshot_check_deadline(deadline)?;
         let fetched = Instant::now();
         let wda_or_after = match self.route(g) {
             Route::Wda { client: w, then } => match tokio::time::timeout(screenshot_remaining(deadline), w.screenshot_png()).await {
@@ -1830,7 +1928,8 @@ impl Daemon {
         let (png, via) = match wda_or_after {
             Ok(p) => {
                 // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
-                self.sample_display(g, false).await;
+                let _ = tokio::time::timeout(screenshot_remaining(deadline), self.sample_display(g, false)).await;
+                screenshot_check_deadline(deadline)?;
                 (p, "WDA")
             }
             Err(After::None) => return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into()),
@@ -1843,17 +1942,26 @@ impl Daemon {
                 if after == After::Native { "CoreDevice" } else { "HID" },
             ),
         };
-        let screen = self.screen(g).await?;
+        screenshot_check_deadline(deadline)?;
+        let screen = tokio::time::timeout(screenshot_remaining(deadline), self.screen(g))
+            .await
+            .map_err(|_| screenshot_deadline_error())??;
+        screenshot_check_deadline(deadline)?;
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
         let (png_len, processed) = (png.len(), Instant::now());
         let fetch_ms = processed.duration_since(fetched).as_millis();
-        let (jpeg, caption, geometry, thumb) = tokio::task::spawn_blocking(move || {
-            ictl_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
-        })
+        let (jpeg, caption, geometry, thumb) = tokio::time::timeout(
+            screenshot_remaining(deadline),
+            tokio::task::spawn_blocking(move || {
+                ictl_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
+            }),
+        )
         .await
+        .map_err(|_| screenshot_deadline_error())?
         .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
+        screenshot_check_deadline(deadline)?;
         tracing::info!(
             "screenshot via {via}: {png_len} bytes of PNG fetch={fetch_ms} ms process={} ms",
             processed.elapsed().as_millis()
@@ -2674,6 +2782,22 @@ mod tests {
         let new_gen = hid.generation;
         assert!(hid.mark_healthy(new_gen));
         assert!(session_confirmed_live(true, &hid, Instant::now()));
+    }
+
+    #[test]
+    fn screenshot_deadline_counts_queueing_not_just_capture() {
+        // Measured cold run: 10.2 s queued behind supervision, then a
+        // fresh 13 s budget gave 20.6 s end to end. The deadline must
+        // run from arrival, so a long queue leaves only the remainder.
+        let queued_at = Instant::now() - Duration::from_millis(10_191);
+        let remaining = screenshot_remaining(screenshot_deadline_from(queued_at));
+        assert!(remaining < Duration::from_secs(3), "remaining {remaining:?}");
+        assert!(remaining > Duration::from_secs(2), "remaining {remaining:?}");
+        // A queue longer than the whole budget leaves nothing: the
+        // lock probe is bounded by the same remainder and no PNG
+        // attempt starts on a fresh budget.
+        let stale = Instant::now() - SCREENSHOT_DEADLINE - Duration::from_secs(1);
+        assert_eq!(screenshot_remaining(screenshot_deadline_from(stale)), Duration::ZERO);
     }
 
     #[tokio::test]

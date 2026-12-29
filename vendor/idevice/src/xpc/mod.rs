@@ -87,6 +87,10 @@ pub struct RemoteXpcClient<R: ReadWrite> {
     partial: std::collections::HashMap<u32, Vec<u8>>,
     /// Stream ID for the next outbound file transfer.
     next_outbound_file_stream: u32,
+    /// PNG diagnostic: when armed, log first reply chunk + cumulative bytes.
+    pub(crate) diag_recv_started: Option<std::time::Instant>,
+    pub(crate) diag_recv_bytes: usize,
+    pub(crate) diag_recv_chunks: usize,
 }
 
 impl<R: ReadWrite> RemoteXpcClient<R> {
@@ -96,6 +100,9 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
             root_id: 1,
             partial: std::collections::HashMap::new(),
             next_outbound_file_stream: FIRST_OUTBOUND_FILE_STREAM,
+            diag_recv_started: None,
+            diag_recv_bytes: 0,
+            diag_recv_chunks: 0,
         })
     }
 
@@ -232,6 +239,19 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
                 },
                 None => {
                     let chunk = self.h2_client.read(channel).await?;
+                    if let Some(started) = self.diag_recv_started {
+                        // An empty chunk is not a first byte: only the
+                        // first non-empty chunk counts as evidence the
+                        // device started answering.
+                        let first_byte = self.diag_recv_bytes == 0 && !chunk.is_empty();
+                        self.diag_recv_chunks += 1;
+                        self.diag_recv_bytes += chunk.len();
+                        tracing::info!(target: "ictl_device::diag",
+                            "align event=png_recv_chunk channel={} chunk={} bytes={} total_bytes={} elapsed_ms={} first_byte={}",
+                            channel, self.diag_recv_chunks, chunk.len(), self.diag_recv_bytes,
+                            started.elapsed().as_millis(), first_byte
+                        );
+                    }
                     self.partial.entry(channel).or_default().extend(chunk);
                 }
             }

@@ -2854,3 +2854,70 @@ async fn foldable_inner_floating_window_with_overlay_reads_live_rotation_and_ski
     let phone = src.nodes().find(|n| n.label == "Phone").expect("Phone icon present");
     assert_eq!((phone.frame.x + phone.frame.w / 2.0, phone.frame.y + phone.frame.h / 2.0), (903.0, 284.0));
 }
+
+/// Independent diagnostic acceptance: when the outer alert/AX deadline drops
+/// an in-flight real retry loop, the unfinished attempt must be visible in
+/// the default INFO log, not just successful returns.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn audit_ax_diag_records_cancelled_retry_attempt() {
+    use std::sync::{Arc, Mutex};
+    use tracing::{Event, Metadata, Subscriber};
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Message(String);
+    impl tracing::field::Visit for Message {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if f.name() == "message" { self.0 = format!("{v:?}"); }
+        }
+        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+            if f.name() == "message" { self.0 = v.to_owned(); }
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, m: &Metadata<'_>) -> bool { *m.level() <= tracing::Level::INFO }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id { tracing::span::Id::from_u64(1) }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut m = Message(String::new());
+            event.record(&mut m);
+            if m.0.contains("ax_diag") { self.0.lock().unwrap().push(m.0); }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    struct Mock { pending: bool, attempts: usize }
+    impl AxRetryOps<u32> for &mut Mock {
+        async fn attempt(&mut self, _: bool) -> std::result::Result<ictl_device::Result<u32>, ictl_device::DeviceError> {
+            self.attempts += 1;
+            let stage = AxDiagStage::new("mock_ax_call");
+            if self.pending {
+                std::future::pending().await
+            } else {
+                stage.finish("ok");
+                Ok(Ok(42))
+            }
+        }
+        fn record_ax_success(&mut self) {}
+        async fn drop_tunnel(&mut self) { panic!("unexpected rebuild"); }
+        async fn restart_stuck_ax(&mut self, _: ictl_device::AxStuckKind, _: &str) -> bool { panic!("unexpected restart"); }
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _trace = tracing::subscriber::set_default(Capture(lines.clone()));
+    let mut ok = Mock { pending: false, attempts: 0 };
+    assert_eq!(run_ax_retry(false, &mut ok).await.unwrap(), 42);
+    let complete = std::mem::take(&mut *lines.lock().unwrap());
+    println!("completed attempt INFO: {complete:?}");
+    assert!(complete.iter().any(|s| s.contains("outcome=ok")), "capture positive control");
+    let mut stalled = Mock { pending: true, attempts: 0 };
+    let result = tokio::time::timeout(Duration::from_millis(1200), run_ax_retry(false, &mut stalled)).await;
+    assert!(result.is_err());
+    assert_eq!(stalled.attempts, 1);
+    let cancelled = lines.lock().unwrap().clone();
+    println!("cancelled at simulated 1200ms; attempt_count=1 INFO: {cancelled:?}");
+    assert!(cancelled.iter().any(|s| s.contains("attempt=1") && s.contains("outcome=cancel")),
+        "AX diagnostics omitted the exact timed-out attempt");
+    assert!(cancelled.iter().any(|s| s.contains("stage=mock_ax_call") && s.contains("outcome=cancel") && s.contains("elapsed_ms=1200")),
+        "AX diagnostics omitted the unfinished simulated stage");
+    assert_eq!(cancelled.iter().filter(|s| s.contains("outcome=cancel")).count(), 2);
+    assert!(!complete.iter().any(|s| s.contains("outcome=cancel")));
+}

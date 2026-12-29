@@ -102,6 +102,11 @@ impl ScreenFeed {
     pub fn request_keyframe(&self) {
         let _ = self.keyframe.send(());
     }
+    /// Test-only: seed the stored keyframe a decoder cache would replay.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_last_keyframe_for_test(&self, frame: ScreenFrame) {
+        if let Ok(mut g) = self.last_key.lock() { *g = Some((1, frame)); }
+    }
     pub fn last_keyframe(&self) -> Option<ScreenFrame> {
         self.last_keyframe_with_seq().map(|(_, f)| f)
     }
@@ -209,7 +214,7 @@ fn receive(
                 last_keyframe_ask = Some(Instant::now());
                 fir_seq = fir_seq.wrapping_add(1);
                 let ask = build_keyframe_request(our_ssrc, "iphone-control", media_ssrc, &[], fir_seq);
-                let r = video.send_to(device_port, ask).await; tracing::debug!("pli_fir sent port={device_port} fir_seq={fir_seq} ok={} err={:?}", r.is_ok(), r.err());
+                let r = video.send_to(device_port, ask).await; tracing::info!("align event=pli_fir_sent port={device_port} fir_seq={fir_seq} ok={} err={:?}", r.is_ok(), r.err());
             }
         }
     })

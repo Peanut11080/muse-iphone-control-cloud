@@ -297,6 +297,33 @@ async fn png_silence_within_truncated_budget_cancels_reply_and_keeps_tunnel() {
     assert_eq!(d.recovery.rebuild_count(),rebuilds_before,"kept tunnel must not rebuild");
 }
 
+/// Decoupling: PNG capture needs only the tunnel, not an open HID
+/// session. With no HID/feed at all, a seeded PNG reply succeeds with
+/// zero recovery rebuilds and no generation change -- HID silence or
+/// a slow surface listing cannot block the screenshot path.
+#[tokio::test]
+async fn png_capture_without_hid_session_succeeds_without_rebuild() {
+    let d=crate::core::tests::test_daemon("png-no-hid");
+    let mut g=d.inner.lock().await;
+    let ep=ictl_device::Endpoint {udid:"PNG-MOCK".into(),device_id:7,link:ictl_device::Link::Usb,network_address:None};
+    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint_at(&ep,ictl_device::UsbmuxdAddr::TcpSocket("127.0.0.1:9".parse().unwrap()))));
+    let (mut t,_peer)=Tunnel::for_test_duplex();
+    assert!(!t.hid_open(), "precondition: no HID session");
+    let (tx,rx)=tokio::sync::oneshot::channel();
+    let calls=Arc::new(AtomicUsize::new(0));
+    t.seed_png_for_test(rx,calls.clone(),Duration::ZERO);
+    tx.send(Ok(vec![7,8,9])).unwrap();
+    g.session.tunnel=Some(t);
+    let gen_before=g.session.hid.generation;
+    let rebuilds=d.recovery.rebuild_count();
+    let png=d.hid_screenshot_by(&mut g,Instant::now()+Duration::from_millis(500)).await.unwrap();
+    assert_eq!(png,vec![7,8,9]);
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    assert_eq!(d.recovery.rebuild_count(),rebuilds,"PNG-only capture must not claim HID recovery");
+    assert_eq!(g.session.hid.generation,gen_before);
+    assert!(!g.session.tunnel.as_ref().unwrap().hid_open(),"capture must not open HID");
+}
+
 #[tokio::test]
 async fn png_disconnect_does_not_retry_beyond_remaining_budget() {
     let d=crate::core::tests::test_daemon("round3-png-disconnected");
@@ -695,4 +722,86 @@ async fn orientation_png_dimensions_alone_still_do_not_send() {
         Delivery::NotSent,
     );
     assert!(g.session.tunnel.is_some());
+}
+
+/// Entry-level decoupling control: with latest-frame enabled but no
+/// HEVC feed and no open HID session, the public `screenshot()` entry
+/// must go straight to PNG. Pre-decoupling it restarted HID just to
+/// obtain a feed; that rebuild (slow, timed out, or failed) recorded
+/// a recovery epoch and the PNG fallback then reported AlreadyFailed
+/// / zero budget without ever capturing, even though a PNG reply was
+/// ready on the existing tunnel. Here the mock HID open fails fast
+/// (no displayservice on the duplex peer), reproducing the recorded-
+/// failure half of that coupling; the silent loopback endpoint also
+/// proves no rebuild connection is attempted. Post-decoupling the
+/// seeded PNG reply must return promptly, with zero recovery
+/// rebuilds, no generation change, and HID still closed.
+#[test]
+fn screenshot_entry_png_not_blocked_by_hid_rebuild() {
+    const CHILD: &str = "ICTL_TEST_SCREENSHOT_DECOUPLE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let d = crate::core::tests::test_daemon("screenshot-decouple-entry");
+            let mut g = d.inner.lock().await;
+            let ep = ictl_device::Endpoint { udid: "DECOUPLE-MOCK".into(), device_id: 7, link: ictl_device::Link::Usb, network_address: None };
+            g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint_at(&ep, ictl_device::UsbmuxdAddr::TcpSocket(addr))));
+            g.conn.info = Some(ictl_device::DeviceInfo { product_version: "27.3".into(), ..Default::default() });
+            g.persisted.record_screen("DECOUPLE-MOCK", ictl_device::ScreenSize { width: 160.0, height: 284.0 });
+            let (mut tunnel, _peer) = Tunnel::for_test_duplex();
+            assert!(!tunnel.hid_open(), "precondition: no HID session/feed");
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let png_calls = Arc::new(AtomicUsize::new(0));
+            tunnel.seed_png_for_test(rx, png_calls.clone(), Duration::ZERO);
+            reply.send(Ok(ictl_imaging::solid_png_for_test(160, 284, [255, 255, 255, 255]))).unwrap();
+            g.session.tunnel = Some(tunnel);
+            assert!(g.session.hid.latest_frame.is_none(), "precondition: no HEVC feed");
+            g.cache.unlocked_at = Some(Instant::now());
+            let gen_before = g.session.hid.generation;
+            let rebuilds = d.recovery.rebuild_count();
+            let started = Instant::now();
+            let response = d.screenshot(&mut g, None, Duration::ZERO).await
+                .expect("PNG screenshot must not be blocked by HID rebuild");
+            let elapsed = started.elapsed();
+            let crate::protocol::Response::Image { caption, .. } = response else { panic!("expected image") };
+            println!("screenshot-entry decouple: elapsed_ms={} png_calls={} rebuilds={} caption={caption}",
+                elapsed.as_millis(), png_calls.load(Ordering::SeqCst), d.recovery.rebuild_count());
+            assert!(elapsed < Duration::from_secs(5), "screenshot took {elapsed:?}; HID rebuild leaked into PNG path");
+            assert_eq!(png_calls.load(Ordering::SeqCst), 1);
+            assert!(!caption.contains("latest frame"), "{caption}");
+            assert_eq!(d.recovery.rebuild_count(), rebuilds, "screenshot must not claim HID recovery");
+            assert_eq!(g.session.hid.generation, gen_before);
+            assert!(!g.session.tunnel.as_ref().unwrap().hid_open(), "screenshot must not open HID");
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "screenshot must not even connect for an HID rebuild");
+        });
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tools::acceptance_tests::screenshot_entry_png_not_blocked_by_hid_rebuild", "--nocapture"])
+        .env(CHILD, "1").env(ictl_protocol::env::LATEST_FRAME, "1")
+        .output().unwrap();
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// Zero-duration timeout still polls a ready future. Expired screenshot
+/// must not enter capture or cached-image paths even with instant unlock.
+#[tokio::test]
+async fn audit_expired_screenshot_does_not_return_ready_preview() {
+    let d = crate::core::tests::test_daemon("expired-preview");
+    let png = ictl_imaging::solid_png_for_test(40, 80, [30, 120, 210, 255]);
+    let (decoded, thumb) = imaging::decode_with_thumb(&png).unwrap();
+    let mut g = d.inner.lock().await;
+    g.persisted = serde_json::from_str(r#"{"screen":{"width":40.0,"height":80.0}}"#).unwrap();
+    g.cache.screenshot = Some(crate::core::CachedShot {
+        at: Instant::now(), img: Arc::new(decoded), thumb, png_len: png.len(), via: "CoreDevice",
+    });
+    g.cache.unlocked_at = Some(Instant::now());
+    let queued_at = Instant::now() - SCREENSHOT_DEADLINE - Duration::from_millis(10);
+    let result = d.screenshot_queued(&mut g, Some((0., 0., 20., 40.)), Duration::from_secs(2), queued_at).await;
+    let image = matches!(result, Ok(Response::Image { .. }));
+    println!("remaining_ms=0 ready_preview_returned={image}");
+    assert!(!image, "an expired screenshot returned a cached image");
 }

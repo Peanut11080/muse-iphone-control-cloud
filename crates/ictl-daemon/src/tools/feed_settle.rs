@@ -689,11 +689,19 @@ impl LatestFrameCache {
                     return;
                 }
                 // Replay is decoder warm-up only; its meta is stamped in the
-                // past so it can never pass operation-mode newness.
+                // past so it can never pass operation-mode newness. It must
+                // NOT clear need_key: following live deltas reference a
+                // chain this fresh decoder never received, and decoding
+                // them against the replayed reference reproduces the old
+                // picture (skip blocks copy it) under a fresh meta — the
+                // rc1 stale-screenshot failure. Only a live keyframe,
+                // elicited by the need_key PLI pacing below, may validate
+                // subsequent frames.
                 seq += 1;
                 metas_w.lock().unwrap().push_back(FrameMeta { seq, received_at: Instant::now() - Duration::from_secs(3600) });
-                if ictl_video::hevc::write_frame(&mut stdin, &kf.data).await.is_ok() { need_key = false; }
-                else { diag_w.invalid.store(true, Ordering::Release); return; }
+                if ictl_video::hevc::write_frame(&mut stdin, &kf.data).await.is_err() {
+                    diag_w.invalid.store(true, Ordering::Release); return;
+                }
             }
             let mut last_key_req = Instant::now();
             loop {
@@ -778,6 +786,7 @@ impl LatestFrameCache {
         let src0 = self.diag.src_frames.load(Ordering::Relaxed);
         let dec0 = self.diag.decoded.load(Ordering::Relaxed);
         let mut last_ask = request_started;
+        let mut pli_asks = 0u64;
         loop {
             if self.is_invalid() { return None; }
             if let Some(f) = self.preview() {
@@ -800,10 +809,10 @@ impl LatestFrameCache {
                     "other"
                 };
                 tracing::info!(
-                    "screenshot no new HEVC frame within {}ms gen={} cause={} src_delta={} dec_delta={} metas_pending={} slot_seq={:?}; re-capturing PNG",
+                    "screenshot no new HEVC frame within {}ms gen={} cause={} src_delta={} dec_delta={} metas_pending={} slot_seq={:?} pli_asks={}; re-capturing PNG",
                     KEYFRAME_WAIT.as_millis(), self.generation, cause, src_delta, dec_delta,
                     self.metas.lock().unwrap().len(),
-                    self.slot.borrow().as_ref().map(|f| f.seq)
+                    self.slot.borrow().as_ref().map(|f| f.seq), pli_asks
                 );
                 return None;
             }
@@ -817,6 +826,8 @@ impl LatestFrameCache {
                 && last_ask.elapsed() >= Duration::from_millis(300)
             {
                 self.feed.request_keyframe();
+                pli_asks += 1;
+                tracing::info!("align event=hevc_pli_ask gen={} ask={} elapsed_ms={}", self.generation, pli_asks, request_started.elapsed().as_millis());
                 last_ask = Instant::now();
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

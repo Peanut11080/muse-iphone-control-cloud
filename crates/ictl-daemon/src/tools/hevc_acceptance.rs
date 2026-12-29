@@ -139,7 +139,7 @@ fn preview_respects_requested_maximum_age() {
             let mut g=d.inner.lock().await;
             g.session.hid.latest_frame=Some(cache);
             g.cache.unlocked_at=Some(Instant::now());
-            let response=d.screenshot_inner(&mut g,None,Duration::from_millis(1)).await;
+            let response=d.screenshot_inner(&mut g,None,Duration::from_millis(1),Instant::now()).await;
             let stale_image=matches!(response,Ok(crate::protocol::Response::Image{..}));
             println!("preview max_age_ms=1 actual_age_ms={age} returned_image={stale_image}");
             assert!(!stale_image,"preview ignored max_age_ms");
@@ -196,7 +196,7 @@ fn idle_then_page_change_returns_fresh_image_and_counts_png_fallback() {
             g.session.hid.latest_frame=Some(cache);
             g.cache.unlocked_at=Some(Instant::now());
             let t=Instant::now();
-            let idle=d.screenshot_inner(&mut g,None,Duration::ZERO).await;
+            let idle=d.screenshot_inner(&mut g,None,Duration::ZERO,Instant::now()).await;
             let idle_ms=t.elapsed().as_millis();
             let num_pli=std::iter::from_fn(||key_requests.try_recv().ok()).count();
             let idle_caption=match idle.unwrap(){crate::protocol::Response::Image{caption,..}=>caption,other=>panic!("{other:?}")};
@@ -218,7 +218,7 @@ fn idle_then_page_change_returns_fresh_image_and_counts_png_fallback() {
                     tx.send(ScreenFrame { received_at: Instant::now(), key,data:Arc::new(raw[p..p+n].to_vec()) }).unwrap();
                 }
             };
-            let (response,())=tokio::join!(d.screenshot_inner(&mut g,None,Duration::ZERO),producer);
+            let (response,())=tokio::join!(d.screenshot_inner(&mut g,None,Duration::ZERO,Instant::now()),producer);
             let ms=t.elapsed().as_millis();
             let crate::protocol::Response::Image{jpeg_base64,caption,..}=response.unwrap() else{panic!("no image")};
             let data=base64::Engine::decode(&base64::engine::general_purpose::STANDARD,jpeg_base64).unwrap();
@@ -300,7 +300,7 @@ fn queued_old_page_falls_back_to_fresh_png_once() {
             // No yields or new source packets between pre-request send and screenshot.
             for frame in fixture() { tx.send(frame).unwrap(); }
             let start=Instant::now();
-            let result=d.screenshot_inner(&mut g,None,Duration::ZERO).await.unwrap();
+            let result=d.screenshot_inner(&mut g,None,Duration::ZERO,Instant::now()).await.unwrap();
             let crate::protocol::Response::Image{jpeg_base64,caption,..}=result else{panic!("expected image")};
             let jpeg=base64::Engine::decode(&base64::engine::general_purpose::STANDARD,jpeg_base64).unwrap();
             let thumb=ictl_imaging::thumbnail(&jpeg).unwrap();
@@ -317,4 +317,113 @@ fn queued_old_page_falls_back_to_fresh_png_once() {
         .env(CHILD,"1").env(ictl_protocol::env::LATEST_FRAME,"1").output().unwrap();
     println!("{}",String::from_utf8_lossy(&output.stdout));
     assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+}
+
+/// Regression (rc1 real-device freshness failure): a decoder cache spawned
+/// after the screen changed replays the stored pre-change keyframe for
+/// warm-up. The next live frames on a static screen are deltas whose
+/// reference chain this fresh decoder does not have; decoding them against
+/// the replayed reference reproduces the old picture (skip blocks copy the
+/// reference), yet their meta is fresh. The cache must keep requiring a
+/// live keyframe after replay and never serve that delta-decoded old page.
+#[tokio::test(flavor = "current_thread")]
+async fn replayed_keyframe_must_not_validate_following_delta_as_fresh() {
+    let (feed, tx, _keyframe_requests) = ScreenFeed::test_channel();
+    let frames = fixture();
+    // Stored keyframe = old page, as last_key holds after an unwatched
+    // interval (no subscriber => assembler emits nothing, last_key stale).
+    feed.set_last_keyframe_for_test(frames[0].clone());
+    let cache = LatestFrameCache::spawn(feed).expect("ffmpeg fixture required");
+    let started = Instant::now();
+    // Live deltas flush ffmpeg's probe buffer and decoder delay, as
+    // continuous phone frames would. Only after they have had time to be
+    // (wrongly) served does the live keyframe arrive.
+    for f in &frames[1..40] {
+        let mut delta = f.clone();
+        delta.received_at = Instant::now();
+        tx.send(delta).unwrap();
+    }
+    // Live keyframe (same fixture picture/params as the replay, like a
+    // phone IDR after PLI) only arrives after the deltas had their chance.
+    let live_key = frames[0].clone();
+    let producer = async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for _ in 0..8 {
+            let mut kf = live_key.clone();
+            kf.received_at = Instant::now();
+            tx.send(kf).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ((result, elapsed_ms), ()) = tokio::join!(async { let r = cache.wait_new_frame(started).await; (r, started.elapsed().as_millis()) }, producer);
+    println!("diag src={} decoded={} invalid={} metas={} preview_seq={:?}",
+        cache.diag.src_frames.load(Ordering::SeqCst), cache.diag.decoded.load(Ordering::SeqCst),
+        cache.is_invalid(), cache.metas.lock().unwrap().len(), cache.slot.borrow().as_ref().map(|f| f.seq));
+    let result = result.expect("fresh live keyframe must be served");
+    let thumb = ictl_imaging::thumbnail(&result.jpeg).unwrap();
+    let luma = thumb.iter().map(|x| *x as u64).sum::<u64>() / thumb.len() as u64;
+    println!("replay+delta+key: served seq={} mean_luma={luma} elapsed_ms={elapsed_ms}", result.seq);
+    // The delta-decoded old page was available within ~50 ms; a correct
+    // cache cannot serve anything until the live keyframe at 1500 ms.
+    assert!(elapsed_ms >= 1400, "served delta-decoded old page before live keyframe, seq={} elapsed_ms={elapsed_ms}", result.seq);
+}
+
+// Independent audit: send ONLY non-key frames before the live IDR. The
+// supplied fixture has an additional IDR at index 30, so the sender in
+// the submitted test (frames[1..40]) is not strictly delta-only.
+#[tokio::test(flavor = "current_thread")]
+async fn audit_replay_without_live_key_must_not_be_fresh() {
+    let (feed, tx, mut requests) = ScreenFeed::test_channel();
+    let frames = fixture();
+    feed.set_last_keyframe_for_test(frames[0].clone());
+    let cache = LatestFrameCache::spawn(feed).expect("ffmpeg required");
+    while requests.try_recv().is_ok() {}
+    let start = Instant::now();
+    let deltas: Vec<_> = frames[1..].iter().take_while(|f| !f.key).cloned().collect();
+    assert_eq!(deltas.len(), 29);
+    for mut f in deltas {
+        assert!(!f.key);
+        f.received_at = Instant::now();
+        tx.send(f).unwrap();
+    }
+    let result = cache.wait_new_frame(start).await;
+    let asks = std::iter::from_fn(|| requests.try_recv().ok()).count();
+    println!("strict delta only: result={:?} source={} decoded={} pli={} elapsed_ms={}", result.as_ref().map(|f| f.seq), cache.diag.src_frames.load(Ordering::SeqCst), cache.diag.decoded.load(Ordering::SeqCst), asks, start.elapsed().as_millis());
+    assert!(result.is_none(), "replay plus live deltas yielded mislabeled fresh image");
+    assert!(asks > 0, "no retry request for live IDR");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn audit_replay_then_distinct_page_must_return_new_pixels() {
+    let (feed, tx, _requests) = ScreenFeed::test_channel();
+    let old = fixture();
+    feed.set_last_keyframe_for_test(old[0].clone());
+    let cache = LatestFrameCache::spawn(feed).expect("ffmpeg required");
+    let raw = include_bytes!("../../testdata/acceptance/white-page.hevc");
+    let packets: Vec<(usize,usize,bool)> = serde_json::from_str(include_str!("../../testdata/acceptance/white-page-packets.json")).unwrap();
+    let start=Instant::now();
+    let delta_only: Vec<_> = packets[1..].iter().take_while(|p| !p.2).collect();
+    assert_eq!(delta_only.len(),29);
+    for &(p,n,key) in delta_only {
+        assert!(!key);
+        tx.send(ScreenFrame { received_at: Instant::now(), key, data: Arc::new(raw[p..p+n].to_vec()) }).unwrap();
+    }
+    // Keep the source open through the read, like a connected device.
+    let _source_keepalive = tx.clone();
+    let producer=async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let idr_at=Instant::now();
+        for (p,n,key) in packets {
+            tx.send(ScreenFrame { received_at: Instant::now(), key, data: Arc::new(raw[p..p+n].to_vec()) }).unwrap();
+        }
+        idr_at
+    };
+    let ((result, elapsed), idr_at) = tokio::join!(async { let result=cache.wait_new_frame(start).await; (result, start.elapsed().as_millis()) },producer);
+    println!("distinct diagnostics: result={:?} src={} decoded={} invalid={} pending={} elapsed_ms={}",result.as_ref().map(|f|f.seq),cache.diag.src_frames.load(Ordering::SeqCst),cache.diag.decoded.load(Ordering::SeqCst),cache.is_invalid(),cache.metas.lock().unwrap().len(),elapsed);
+    let result=result.expect("expected live distinct page");
+    let thumb=ictl_imaging::thumbnail(&result.jpeg).unwrap();
+    let mean=thumb.iter().map(|x|*x as u64).sum::<u64>()/thumb.len() as u64;
+    println!("distinct page: seq={} luma={} elapsed_ms={} frame_after_live_idr={}",result.seq,mean,elapsed,result.received_at>=idr_at);
+    assert!(result.received_at>=idr_at,"result stamped before live IDR");
+    assert!(mean>240,"old or wrong page returned");
 }

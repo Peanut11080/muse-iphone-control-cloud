@@ -568,3 +568,56 @@ async fn expired_session_reply_after_surviving_tap_cannot_replace_new_session() 
         assert!(p.state.lockdown_queries.load(Ordering::SeqCst)>0, "expired unlock cache must be checked through mock lockdown");
     }).await;
 }
+
+/// Independent acceptance: expiration must release a waiter while the
+/// supervision lane still owns Inner, without cancelling that owner.
+#[tokio::test]
+async fn audit_screenshot_queue_deadline_returns_before_owner_releases() {
+    let d = tests::test_daemon("audit-screenshot-queue-deadline");
+    let owner = d.inner.lock().await;
+    let queued_at = Instant::now() - Duration::from_millis(12_900);
+    let req = Request::Screenshot { region: None, max_age_ms: 0 };
+    let call = d.handle(req, queued_at, CallCtx::default());
+    tokio::pin!(call);
+    let response = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    println!("owner_held=true deadline_ms=13000 age_ms={} request_finished={}", queued_at.elapsed().as_millis(), response.is_ok());
+    assert!(d.inner.try_lock().is_err(), "waiter must not cancel owner");
+    drop(owner);
+    assert!(response.is_ok(), "request still waiting for Inner after absolute screenshot deadline");
+    assert!(matches!(response.unwrap(), Response::Error { .. }), "expired request must fail");
+}
+
+/// Two expired screenshot waiters share one owner: both release at the
+/// deadline, the owner is untouched, and a later request is not blocked
+/// by the expired waiters once the owner lets go.
+#[tokio::test]
+async fn screenshot_queue_deadline_shared_owner_and_next_request() {
+    let d = tests::test_daemon("screenshot-queue-shared-owner");
+    let owner = d.inner.lock().await;
+    let queued_at = Instant::now() - Duration::from_millis(12_900);
+    let mk = || {
+        d.handle(
+            Request::Screenshot { region: None, max_age_ms: 0 },
+            queued_at,
+            CallCtx::default(),
+        )
+    };
+    let (r1, r2) = tokio::time::timeout(Duration::from_millis(500), async { tokio::join!(mk(), mk()) })
+        .await
+        .expect("both expired waiters must return before owner releases");
+    assert!(matches!(r1, Response::Error { .. }));
+    assert!(matches!(r2, Response::Error { .. }));
+    assert!(d.inner.try_lock().is_err(), "waiters must not cancel owner");
+    drop(owner);
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        d.handle(
+            Request::Screenshot { region: None, max_age_ms: 0 },
+            Instant::now(),
+            CallCtx::default(),
+        ),
+    )
+    .await
+    .expect("next request must not be blocked by expired waiters");
+    assert!(matches!(next, Response::Error { .. }), "no device in test daemon");
+}

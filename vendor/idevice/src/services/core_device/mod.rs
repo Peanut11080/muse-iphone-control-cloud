@@ -169,6 +169,7 @@ impl<R: ReadWrite> CoreDeviceServiceClient<R> {
             None => crate::xpc::Dictionary::new().into(),
         };
 
+        let is_png = feature.as_deref().is_some_and(|f| f.contains("capturescreenshot"));
         let mut req = xpc::Dictionary::new();
         let protocol_version = if action_identifier.is_some() { 2 } else { 0 };
         req.insert(
@@ -202,8 +203,44 @@ impl<R: ReadWrite> CoreDeviceServiceClient<R> {
             );
         }
 
-        self.inner.send_object(req, true).await?;
-        let res = self.inner.recv().await?;
+        let diag_started = std::time::Instant::now();
+        let diag_phase = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=send 1=recv 2=done
+        struct DiagGuard { started: std::time::Instant, phase: std::sync::Arc<std::sync::atomic::AtomicU8>, armed: bool }
+        impl Drop for DiagGuard {
+            fn drop(&mut self) {
+                if self.armed && self.phase.load(std::sync::atomic::Ordering::Relaxed) != 2 {
+                    tracing::info!(target: "ictl_device::diag",
+                        "align event=png_invoke_cancel phase={} elapsed_ms={}",
+                        if self.phase.load(std::sync::atomic::Ordering::Relaxed) == 0 { "send" } else { "recv" },
+                        self.started.elapsed().as_millis()
+                    );
+                }
+            }
+        }
+        let _diag_guard = DiagGuard { started: diag_started, phase: diag_phase.clone(), armed: is_png };
+        if is_png { tracing::info!(target: "ictl_device::diag", "align event=png_invoke_send_start"); }
+        let send_result = self.inner.send_object(req, true).await;
+        if is_png {
+            tracing::info!(target: "ictl_device::diag", "align event=png_invoke_send_end elapsed_ms={} outcome={}",
+                diag_started.elapsed().as_millis(), if send_result.is_ok() { "ok" } else { "err" });
+        }
+        send_result?;
+        diag_phase.store(1, std::sync::atomic::Ordering::Relaxed);
+        if is_png {
+            self.inner.diag_recv_started = Some(std::time::Instant::now());
+            self.inner.diag_recv_bytes = 0;
+            self.inner.diag_recv_chunks = 0;
+            tracing::info!(target: "ictl_device::diag", "align event=png_invoke_recv_start");
+        }
+        let recv_result = self.inner.recv().await;
+        if is_png {
+            tracing::info!(target: "ictl_device::diag", "align event=png_invoke_recv_end elapsed_ms={} chunks={} total_bytes={} outcome={}",
+                diag_started.elapsed().as_millis(), self.inner.diag_recv_chunks, self.inner.diag_recv_bytes,
+                if recv_result.is_ok() { "ok" } else { "err" });
+            self.inner.diag_recv_started = None;
+        }
+        diag_phase.store(2, std::sync::atomic::Ordering::Relaxed);
+        let res = recv_result?;
         let mut res = match res {
             plist::Value::Dictionary(d) => d,
             _ => {

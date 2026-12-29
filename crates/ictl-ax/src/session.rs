@@ -251,6 +251,157 @@ impl std::fmt::Display for TimeoutDetail {
     }
 }
 
+/// Diagnostic-only per-request stage timer (INFO, no screen text): a dropped future still
+/// reports the phase it was cancelled in. `reply_ms` spans write completion to the matching
+/// reply reaching the caller, so it includes transport and the reader task's decode.
+struct ReqDiag {
+    op: TimeoutOp,
+    started: tokio::time::Instant,
+    phase: &'static str,
+    outcome: &'static str,
+    lock_ms: Option<u128>,
+    write_ms: Option<u128>,
+    write_started: Option<tokio::time::Instant>,
+    reply_started: Option<tokio::time::Instant>,
+    skipped: usize,
+}
+
+impl ReqDiag {
+    fn new(op: TimeoutOp) -> Self {
+        Self { op, started: tokio::time::Instant::now(), phase: "lock", outcome: "cancel", lock_ms: None, write_ms: None, write_started: None, reply_started: None, skipped: 0 }
+    }
+    fn finish(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
+        if outcome == "ok" {
+            self.phase = "done";
+        }
+    }
+}
+
+impl Drop for ReqDiag {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed().as_millis();
+        if self.phase == "lock" && self.lock_ms.is_none() {
+            self.lock_ms = Some(elapsed);
+        }
+        if self.write_ms.is_none() {
+            self.write_ms = self.write_started.map(|t| t.elapsed().as_millis());
+        }
+        let reply_ms = self.reply_started.map_or("-".to_string(), |t| t.elapsed().as_millis().to_string());
+        tracing::info!(
+            "ax_diag req op={} outcome={} phase={} elapsed_ms={} lock_ms={} write_ms={} reply_ms={} skipped={}",
+            self.op,
+            self.outcome,
+            self.phase,
+            elapsed,
+            self.lock_ms.map_or("-".to_string(), |v| v.to_string()),
+            self.write_ms.map_or("-".to_string(), |v| v.to_string()),
+            reply_ms,
+            self.skipped
+        );
+    }
+}
+
+/// Diagnostic-only walk stage timer (INFO, counts and durations only, no screen text):
+/// separates lock wait, request writes, reply wait (transport + reader decode), local
+/// element parsing/assembly, and the missing-child recheck. A dropped future reports
+/// the counters reached so far with `outcome=cancel`. Reader decode counters cover
+/// the whole observation window (including lock wait/unrelated frames); decode time
+/// overlaps reply wait and must not be added to the stage durations.
+struct WalkDiag {
+    started: tokio::time::Instant,
+    outcome: &'static str,
+    cutoff: Option<&'static str>,
+    lock_ms: Option<u128>,
+    batches: usize,
+    sent: usize,
+    replies: usize,
+    skipped: usize,
+    write_ms: u128,
+    recv_ms: u128,
+    process_ms: u128,
+    first_reply_ms: Option<u128>,
+    recheck_sent: usize,
+    recheck_ms: u128,
+    decode_frames: Arc<AtomicU64>,
+    decode_nanos: Arc<AtomicU64>,
+    decode_frames0: u64,
+    decode_nanos0: u64,
+    /// In-flight lock/write/recv/recheck segment, so cancellation still attributes its wait
+    pending: Option<(&'static str, tokio::time::Instant)>,
+}
+
+impl WalkDiag {
+    fn new(decode_frames: Arc<AtomicU64>, decode_nanos: Arc<AtomicU64>) -> Self {
+        let decode_frames0 = decode_frames.load(Ordering::Relaxed);
+        let decode_nanos0 = decode_nanos.load(Ordering::Relaxed);
+        Self {
+            started: tokio::time::Instant::now(),
+            outcome: "cancel",
+            cutoff: None,
+            lock_ms: None,
+            batches: 0,
+            sent: 0,
+            replies: 0,
+            skipped: 0,
+            write_ms: 0,
+            recv_ms: 0,
+            process_ms: 0,
+            first_reply_ms: None,
+            recheck_sent: 0,
+            recheck_ms: 0,
+            decode_frames,
+            decode_nanos,
+            decode_frames0,
+            decode_nanos0,
+            pending: None,
+        }
+    }
+    fn finish(&mut self, outcome: &'static str, cutoff: Option<WalkCutoff>) {
+        self.outcome = outcome;
+        self.cutoff = cutoff.map(|c| match c {
+            WalkCutoff::ElementLimit => "element_limit",
+            WalkCutoff::Timeout => "timeout",
+            WalkCutoff::DepthLimit => "depth_limit",
+            WalkCutoff::Unreadable => "unreadable",
+        });
+    }
+}
+
+impl Drop for WalkDiag {
+    fn drop(&mut self) {
+        if let Some((kind, since)) = self.pending.take() {
+            match kind {
+                "lock" => self.lock_ms = Some(since.elapsed().as_millis()),
+                "write" => self.write_ms += since.elapsed().as_millis(),
+                "recheck" => self.recheck_ms += since.elapsed().as_millis(),
+                _ => self.recv_ms += since.elapsed().as_millis(),
+            }
+        }
+        let frames = self.decode_frames.load(Ordering::Relaxed).saturating_sub(self.decode_frames0);
+        let decode_ms = self.decode_nanos.load(Ordering::Relaxed).saturating_sub(self.decode_nanos0) / 1_000_000;
+        tracing::info!(
+            "ax_diag walk outcome={} cutoff={} elapsed_ms={} lock_ms={} batches={} sent={} replies={} skipped={} write_ms={} recv_ms={} process_ms={} first_reply_ms={} recheck_sent={} recheck_ms={} decode_frames={} decode_ms={}",
+            self.outcome,
+            self.cutoff.unwrap_or("-"),
+            self.started.elapsed().as_millis(),
+            self.lock_ms.map_or("-".to_string(), |v| v.to_string()),
+            self.batches,
+            self.sent,
+            self.replies,
+            self.skipped,
+            self.write_ms,
+            self.recv_ms,
+            self.process_ms,
+            self.first_reply_ms.map_or("-".to_string(), |v| v.to_string()),
+            self.recheck_sent,
+            self.recheck_ms,
+            frames,
+            decode_ms
+        );
+    }
+}
+
 /// A pushed tree and when it came
 #[derive(Debug, Clone)]
 pub struct PushedAt {
@@ -285,6 +436,9 @@ pub struct Session<S> {
     opened_at: Instant,
     /// `0` if no DTX frame has ever been received; otherwise `1 + nanos_since_opened` of the latest received frame.
     last_frame_nanos: Arc<AtomicU64>,
+    /// Diagnostic counters: full response decodes in the reader task and their total time
+    decode_frames: Arc<AtomicU64>,
+    decode_nanos: Arc<AtomicU64>,
     /// A request stopped halfway (cancelled, or its write failed): what is on the stream is no longer known (half a
     /// message written, an answer still to come for nobody), so the session counts as closed and is opened again
     abandoned: AtomicBool,
@@ -493,6 +647,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let (closed_tx, closed) = watch::channel(false);
         #[cfg(test)]
         let test_stats = Arc::new(ReadLoopStats::default());
+        let decode_frames = Arc::new(AtomicU64::new(0));
+        let decode_nanos = Arc::new(AtomicU64::new(0));
         let reader = tokio::spawn(read_loop(
             reader,
             writer.clone(),
@@ -501,6 +657,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             closed_tx,
             opened_at,
             last_frame_nanos.clone(),
+            decode_frames.clone(),
+            decode_nanos.clone(),
             #[cfg(test)]
             test_stats.clone(),
         ));
@@ -511,6 +669,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             closed,
             opened_at,
             last_frame_nanos,
+            decode_frames,
+            decode_nanos,
             abandoned: AtomicBool::new(false),
             stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
@@ -523,7 +683,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     }
 }
 
-#[cfg_attr(test, allow(clippy::too_many_arguments))]
+#[allow(clippy::too_many_arguments)]
 async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     mut reader: BufReader<ReadHalf<S>>,
     writer: Arc<tokio::sync::Mutex<WriteHalf<S>>>,
@@ -532,6 +692,8 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
     closed: watch::Sender<bool>,
     opened_at: Instant,
     last_frame_nanos: Arc<AtomicU64>,
+    decode_frames: Arc<AtomicU64>,
+    decode_nanos: Arc<AtomicU64>,
     #[cfg(test)] stats: Arc<ReadLoopStats>,
 ) {
     loop {
@@ -602,7 +764,11 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         };
         #[cfg(test)]
         stats.full_decodes.fetch_add(1, Ordering::Relaxed);
-        let Some(r) = archive::decode(inner).ok().as_ref().and_then(Response::from_obj) else { continue };
+        let decode_t0 = Instant::now();
+        let decoded = archive::decode(inner).ok().as_ref().and_then(Response::from_obj);
+        decode_frames.fetch_add(1, Ordering::Relaxed);
+        decode_nanos.fetch_add(decode_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let Some(r) = decoded else { continue };
         tracing::debug!(
             "remoteAXService: response to request type {}, notification {}, error {}, result {}",
             r.request_type,
@@ -760,30 +926,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     where
         F: FnMut(&Response) -> bool,
     {
+        let op = TimeoutOp::from_request_type(request_type);
+        let mut diag = ReqDiag::new(op);
         if self.is_closed() {
+            diag.finish("closed");
             return Err(AxError::Closed);
         }
         let started = Instant::now();
         let started_tokio = tokio::time::Instant::now();
         let deadline = started_tokio + budget;
-        let op = TimeoutOp::from_request_type(request_type);
         let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
             Ok(g) => g,
-            Err(_) => return Err(AxError::Timeout(self.timeout_detail(op, TimeoutPhase::Lock, started, budget, 0))),
+            Err(_) => {
+                diag.finish("timeout_lock");
+                return Err(AxError::Timeout(self.timeout_detail(op, TimeoutPhase::Lock, started, budget, 0)));
+            }
         };
+        diag.lock_ms = Some(diag.started.elapsed().as_millis());
+        diag.phase = "prepare";
         if self.is_closed() {
+            diag.finish("closed");
             return Err(AxError::Closed);
         }
         if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request_type) {
             // A previous request of this exact type timed out on the wire; late replies (especially errors or unkeyed
             // responses like `APP_OBJECT` / `FRONTMOST_APP`) cannot be safely distinguished, so force a clean session.
             self.abandon();
+            diag.finish("closed");
             return Err(AxError::Closed);
         }
         if tokio::time::Instant::now() >= deadline {
+            diag.finish("timeout_budget");
             return Err(AxError::Timeout(self.timeout_detail(op, TimeoutPhase::Budget, started, budget, 0)));
         }
-        let (mut rx, flight) = self.start()?;
+        let (mut rx, flight) = match self.start() {
+            Ok(v) => v,
+            Err(e) => {
+                diag.finish("closed");
+                return Err(e);
+            }
+        };
         let mut closed = self.closed.clone();
         let r = async {
             let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
@@ -793,6 +975,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             let per_write = tokio::time::Instant::now() + WRITE_TIMEOUT;
             let write_deadline = per_write.min(deadline);
             let write_budget = write_deadline.saturating_duration_since(started_tokio);
+            let write_t0 = tokio::time::Instant::now();
+            diag.phase = "write";
+            diag.write_started = Some(write_t0);
             match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &msg).await })
                 .await
             {
@@ -801,6 +986,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     return Err(write_stalled(self.timeout_detail(op, TimeoutPhase::Write, started, write_budget, 0)));
                 }
             }
+            diag.write_ms = Some(write_t0.elapsed().as_millis());
+            diag.phase = "reply";
+            diag.reply_started = Some(tokio::time::Instant::now());
             let mut skipped_replies = 0usize;
             loop {
                 let r = tokio::select! {
@@ -825,6 +1013,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     return Ok(Ok(r));
                 }
                 skipped_replies += 1;
+                diag.skipped = skipped_replies;
                 tracing::debug!("remoteAXService: passed over a late answer to request type {}", r.request_type);
             }
         }
@@ -835,12 +1024,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 flight.done();
                 r
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                diag.finish(match &e {
+                    AxError::Closed => "closed",
+                    AxError::Timeout(_) => "timeout",
+                    AxError::Io(_) => "io_err",
+                    AxError::Protocol(_) | AxError::Archive(_) => "protocol_err",
+                });
+                return Err(e);
+            }
         };
-        let r = r?;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                diag.finish(match &e {
+                    AxError::Closed => "closed",
+                    AxError::Timeout(_) => "timeout_reply",
+                    AxError::Io(_) => "io_err",
+                    AxError::Protocol(_) | AxError::Archive(_) => "protocol_err",
+                });
+                return Err(e);
+            }
+        };
         if r.error != 0 {
+            diag.finish("protocol_err");
             return Err(AxError::Protocol(format!("request type {request_type} failed: error {}", r.error)));
         }
+        diag.finish("ok");
         Ok(r)
     }
 
@@ -1105,25 +1315,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         prune: u64,
         walk_attrs: &[i64],
     ) -> Result<(Vec<Element>, Option<WalkCutoff>)> {
+        let mut diag = WalkDiag::new(self.decode_frames.clone(), self.decode_nanos.clone());
         if self.is_closed() {
+            diag.finish("closed", None);
             return Err(AxError::Closed);
         }
         if limit == 0 {
+            diag.finish("ok", Some(WalkCutoff::ElementLimit));
             return Ok((Vec::new(), Some(WalkCutoff::ElementLimit)));
         }
         let deadline = tokio::time::Instant::now() + budget;
+        diag.pending = Some(("lock", diag.started));
         let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
             Ok(g) => g,
-            Err(_) => return Ok((Vec::new(), Some(WalkCutoff::Timeout))),
+            Err(_) => {
+                diag.finish("ok", Some(WalkCutoff::Timeout));
+                return Ok((Vec::new(), Some(WalkCutoff::Timeout)));
+            }
         };
+        diag.lock_ms = Some(diag.started.elapsed().as_millis());
+        diag.pending = None;
         if self.is_closed() {
+            diag.finish("closed", None);
             return Err(AxError::Closed);
         }
         if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
             self.abandon();
+            diag.finish("closed", None);
             return Err(AxError::Closed);
         }
         if tokio::time::Instant::now() >= deadline {
+            diag.finish("ok", Some(WalkCutoff::Timeout));
             return Ok((Vec::new(), Some(WalkCutoff::Timeout)));
         }
 
@@ -1136,13 +1358,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         // `InFlight` without `done()` marks this session closed and prevents late replies from polluting the next read.
         let mut leave_abandoned = false;
 
-        let (mut rx, flight) = self.start()?;
+        let (mut rx, flight) = match self.start() {
+            Ok(v) => v,
+            Err(e) => {
+                diag.finish("closed", None);
+                return Err(e);
+            }
+        };
         let mut closed = self.closed.clone();
         let params = [("attributes", Param::Ints(walk_attrs.to_vec()))];
         let mut pending: PendingMap<(usize, Option<ObjectRef>)> = PendingMap::new();
         let mut write_buf = Vec::new();
         let mut stop_dispatch = false;
         let mut batch_skipped = 0usize;
+        let mut replies_local = 0usize;
+        let mut skipped_local = 0usize;
 
         let walk_res: Result<Result<()>> = async {
             loop {
@@ -1174,7 +1404,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                                 dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
                                 pending.insert(o, (depth, parent));
                             }
+                            diag.batches += 1;
+                            diag.sent += to_send;
                             let write_started = Instant::now();
+                            let write_diag_t0 = tokio::time::Instant::now();
+                            diag.pending = Some(("write", write_diag_t0));
                             let now = tokio::time::Instant::now();
                             let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * to_send as u32;
                             let per_write_deadline = now + write_wait;
@@ -1187,11 +1421,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             {
                                 Ok(r) => r?,
                                 Err(_) if !parsed.is_empty() && deadline <= per_write_deadline => {
+                                    diag.write_ms += write_diag_t0.elapsed().as_millis();
+                                    diag.pending = None;
                                     cutoff.get_or_insert(WalkCutoff::Timeout);
                                     leave_abandoned = true;
                                     break;
                                 }
                                 Err(_) => {
+                                    diag.write_ms += write_diag_t0.elapsed().as_millis();
+                                    diag.pending = None;
                                     return Err(write_stalled(self.timeout_detail(
                                         TimeoutOp::Attributes,
                                         TimeoutPhase::Write,
@@ -1201,6 +1439,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                                     )));
                                 }
                             }
+                            diag.write_ms += write_diag_t0.elapsed().as_millis();
+                            diag.pending = None;
                         }
                     }
                 }
@@ -1216,19 +1456,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     break;
                 }
                 let recv_started = Instant::now();
+                let recv_diag_t0 = tokio::time::Instant::now();
+                diag.pending = Some(("recv", recv_diag_t0));
                 let recv_wait = self.request_timeout + Duration::from_millis(20) * pending.len() as u32;
                 let per_batch_deadline = now + recv_wait;
                 let recv_deadline = per_batch_deadline.min(deadline);
                 let first = tokio::select! {
                     r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
-                        Ok(None) => return Err(AxError::Closed),
+                        Ok(None) => {
+                            diag.recv_ms += recv_diag_t0.elapsed().as_millis();
+                            diag.pending = None;
+                            return Err(AxError::Closed);
+                        }
                         Err(_) if deadline <= per_batch_deadline => {
+                            diag.recv_ms += recv_diag_t0.elapsed().as_millis();
+                            diag.pending = None;
                             cutoff.get_or_insert(WalkCutoff::Timeout);
                             leave_abandoned = true;
                             break;
                         }
                         Err(_) => {
+                            diag.recv_ms += recv_diag_t0.elapsed().as_millis();
+                            diag.pending = None;
                             return Ok(Err(AxError::Timeout(self.timeout_detail(
                                 TimeoutOp::Attributes,
                                 TimeoutPhase::Reply,
@@ -1238,19 +1488,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             ))));
                         }
                     },
-                    _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+                    _ = closed.wait_for(|c| *c) => {
+                        diag.recv_ms += recv_diag_t0.elapsed().as_millis();
+                        diag.pending = None;
+                        return Err(AxError::Closed);
+                    }
                 };
-
+                diag.recv_ms += recv_diag_t0.elapsed().as_millis();
+                diag.pending = None;
                 let mut process = |r: Response| -> bool {
                     if r.request_type != request::ATTRIBUTES {
                         batch_skipped += 1;
+                        skipped_local += 1;
                         return pending.is_empty();
                     }
                     let Some(entry) = pending.take(r.object) else {
                         batch_skipped += 1;
+                        skipped_local += 1;
                         return pending.is_empty();
                     };
+                    if diag.first_reply_ms.is_none() {
+                        diag.first_reply_ms = Some(diag.started.elapsed().as_millis());
+                    }
                     batch_skipped = 0;
+                    replies_local += 1;
                     let (o, (depth, parent)) = (entry.object, entry.meta);
                     if r.error != 0 {
                         if let Some(parent) = parent {
@@ -1279,6 +1540,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     pending.is_empty()
                 };
 
+                let process_t0 = tokio::time::Instant::now();
                 let mut done = process(first);
                 // Drain any already-received replies so newly discovered children flush together
                 while !done {
@@ -1287,11 +1549,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         Err(_) => break,
                     }
                 }
+                diag.process_ms += process_t0.elapsed().as_millis();
+                diag.replies = replies_local;
+                diag.skipped = skipped_local;
             }
 
             // An attribute error alone cannot distinguish a removed child from an unreadable live one.
             // Re-read each affected parent once under the SAME lock and unified deadline.
+            diag.skipped = skipped_local;
+            let recheck_t0 = tokio::time::Instant::now();
             if cutoff.is_none() && !missing.is_empty() {
+                diag.pending = Some(("recheck", recheck_t0));
                 if tokio::time::Instant::now() >= deadline {
                     cutoff = Some(WalkCutoff::Timeout);
                 } else {
@@ -1307,6 +1575,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                         recheck_pending.insert(parent, ());
                     }
                     let count = recheck_pending.len() as u32;
+                    diag.recheck_sent += count as usize;
                     let write_started = Instant::now();
                     let now = tokio::time::Instant::now();
                     let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * count;
@@ -1373,10 +1642,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                             };
                             if r.request_type != request::ATTRIBUTES {
                                 recheck_skipped += 1;
+                                diag.skipped += 1;
                                 continue;
                             }
                             let Some(entry) = recheck_pending.take(r.object) else {
                                 recheck_skipped += 1;
+                                diag.skipped += 1;
                                 continue;
                             };
                             if r.error == 0 {
@@ -1397,6 +1668,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     }
                 }
             }
+            if diag.pending.take().is_some() {
+                diag.recheck_ms += recheck_t0.elapsed().as_millis();
+            }
             Ok(Ok(()))
         }
         .await;
@@ -1406,14 +1680,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 if !leave_abandoned {
                     flight.done();
                 }
-                Ok((tree::assemble_parsed(root, parsed), cutoff))
+                let assemble_t0 = tokio::time::Instant::now();
+                let els = tree::assemble_parsed(root, parsed);
+                diag.process_ms += assemble_t0.elapsed().as_millis();
+                diag.finish("ok", cutoff);
+                Ok((els, cutoff))
             }
             Ok(Err(e)) => {
                 // Single-batch timeout leaves unanswered attributes requests in flight: abandon the session so late
                 // replies cannot collide with a subsequent walk on the same objects.
+                diag.finish("timeout_reply", cutoff);
                 Err(e)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                diag.finish(match &e {
+                    AxError::Closed => "closed",
+                    AxError::Timeout(_) => "timeout",
+                    AxError::Io(_) => "io_err",
+                    AxError::Protocol(_) | AxError::Archive(_) => "protocol_err",
+                }, cutoff);
+                Err(e)
+            }
         }
     }
 
@@ -1491,6 +1778,249 @@ mod tests {
             }
         });
         Session::connect(ours, Duration::from_secs(2)).await.unwrap()
+    }
+
+
+    /// INFO log capture for diagnostic-stage tests (same pattern as the daemon ax_diag test).
+    fn capture_ax_diag() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        use tracing::{Event, Metadata, Subscriber};
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "message" {
+                    self.0 = format!("{v:?}");
+                }
+            }
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                if f.name() == "message" {
+                    self.0 = v.to_owned();
+                }
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, m: &Metadata<'_>) -> bool {
+                *m.level() <= tracing::Level::INFO
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut m = Message(String::new());
+                event.record(&mut m);
+                if m.0.contains("ax_diag") {
+                    self.0.lock().unwrap().push(m.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Capture(lines.clone()));
+        (lines, guard)
+    }
+
+    fn diag_field(line: &str, key: &str) -> Option<u128> {
+        line.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+            .and_then(|v| v.parse().ok())
+    }
+
+    /// Normal sample: a complete walk logs one walk line with sent/replies/first-reply/decode
+    /// counters, and the returned tree is unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_diag_walk_normal_sample_logs_counters() {
+        let obj = |id, is_app| ObjectRef { pid: 42, id, is_app };
+        let s = tree_phone(move |o, _| match o.id {
+            1 => vec![archive::encode_attr_response(o, 0, Some("root"), &[obj(2, false), obj(3, false)])],
+            _ => vec![archive::encode_attr_response(o, 0, Some("leaf"), &[])],
+        })
+        .await;
+        let (lines, _guard) = capture_ax_diag();
+        let (els, cutoff) = s.walk_report(obj(1, true), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        assert_eq!(els.len(), 3);
+        let lines = lines.lock().unwrap().clone();
+        println!("normal walk INFO: {lines:?}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).expect("walk diag line");
+        assert!(walk.contains("outcome=ok"), "{walk}");
+        assert_eq!(diag_field(walk, "sent"), Some(3), "{walk}");
+        assert_eq!(diag_field(walk, "replies"), Some(3), "{walk}");
+        assert!(diag_field(walk, "first_reply_ms").is_some(), "{walk}");
+        assert!(diag_field(walk, "decode_frames").is_some_and(|n| n >= 3), "{walk}");
+        assert!(!walk.contains("root") && !walk.contains("leaf"), "no screen text: {walk}");
+    }
+
+    // An unmatched stale object is not the first valid response to this walk.
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_ax_walk_unmatched_reply_not_first_valid() {
+        let root = ObjectRef { pid: 42, id: 1, is_app: true };
+        let stale = ObjectRef { pid: 42, id: 99, is_app: false };
+        let s = tree_phone(move |_, _| vec![archive::encode_attr_response(stale, 0, None, &[])]).await;
+        let (lines, _guard) = capture_ax_diag();
+        let (els, cutoff) = s.walk_report(root, 100, Duration::from_millis(150), 0).await.unwrap();
+        assert!(els.is_empty());
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        let lines = lines.lock().unwrap().clone();
+        println!("unmatched INFO: {lines:?}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).unwrap();
+        assert_eq!(diag_field(walk, "skipped"), Some(1), "{walk}");
+        assert_eq!(diag_field(walk, "replies"), Some(0), "{walk}");
+        assert!(diag_field(walk, "first_reply_ms").is_none(), "{walk}");
+    }
+
+    // The simulated device goes silent only on the parent re-read; cancellation
+    // must retain the wait attributed to that recheck.
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_ax_walk_cancel_recheck_retains_wait() {
+        let obj = |id| ObjectRef { pid: 7, id, is_app: id == 1 };
+        let mut root_reads = 0;
+        let s = tree_phone(move |o, _| match o.id {
+            1 => {
+                root_reads += 1;
+                if root_reads == 1 {
+                    vec![archive::encode_attr_response(o, 0, None, &[obj(2)])]
+                } else {
+                    vec![]
+                }
+            }
+            _ => vec![archive::encode_attr_response(o, -25212, None, &[])],
+        }).await;
+        let (lines, _guard) = capture_ax_diag();
+        let r = tokio::time::timeout(Duration::from_millis(200),
+            s.walk_report(obj(1), 100, Duration::from_secs(2), 0)).await;
+        assert!(r.is_err());
+        let lines = lines.lock().unwrap().clone();
+        println!("cancelled recheck INFO: {lines:?}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).unwrap();
+        assert!(walk.contains("outcome=cancel"), "{walk}");
+        assert_eq!(diag_field(walk, "recheck_sent"), Some(1), "{walk}");
+        assert!(diag_field(walk, "recheck_ms").is_some_and(|v| v >= 100), "{walk}");
+    }
+
+    // A request queued behind another operation must attribute its timeout to lock wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_ax_request_lock_timeout_retains_phase_and_wait() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        let _held = s.requests.lock().await;
+        let (lines, _guard) = capture_ax_diag();
+        let r = s.request_within(request::FRONTMOST_APP, None, &[], Duration::from_millis(120)).await;
+        assert!(matches!(r, Err(AxError::Timeout(_))), "{r:?}");
+        let lines = lines.lock().unwrap().clone();
+        println!("lock timeout INFO: {lines:?}");
+        let req = lines.iter().find(|l| l.contains("ax_diag req")).unwrap();
+        assert!(req.contains("outcome=timeout_lock") && req.contains("phase=lock"), "{req}");
+        assert!(diag_field(req, "lock_ms").is_some_and(|v| v >= 100), "{req}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_ax_walk_lock_timeout_retains_wait() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        let _held = s.requests.lock().await;
+        let (lines, _guard) = capture_ax_diag();
+        let root = ObjectRef { pid: 42, id: 1, is_app: true };
+        let (els, cutoff) = s.walk_report(root, 100, Duration::from_millis(120), 0).await.unwrap();
+        assert!(els.is_empty());
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        let lines = lines.lock().unwrap().clone();
+        println!("walk lock timeout INFO: {lines:?}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).unwrap();
+        assert!(diag_field(walk, "lock_ms").is_some_and(|v| v >= 100), "{walk}");
+        assert_eq!(diag_field(walk, "sent"), Some(0), "{walk}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn audit_ax_request_cancel_write_retains_wait() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        let _held = s.writer.lock().await;
+        let (lines, _guard) = capture_ax_diag();
+        let r = tokio::time::timeout(Duration::from_millis(120),
+            s.request(request::FRONTMOST_APP, None, &[])).await;
+        assert!(r.is_err());
+        let lines = lines.lock().unwrap().clone();
+        println!("cancelled write INFO: {lines:?}");
+        let req = lines.iter().find(|l| l.contains("ax_diag req")).unwrap();
+        assert!(req.contains("outcome=cancel") && req.contains("phase=write"), "{req}");
+        assert!(diag_field(req, "write_ms").is_some_and(|v| v >= 100), "{req}");
+        assert!(diag_field(req, "reply_ms").is_none(), "{req}");
+    }
+
+    /// Slow sample: delayed replies show up as first-reply/recv wait, not write or process time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_diag_walk_slow_sample_attributes_reply_wait() {
+        let obj = |id| ObjectRef { pid: 77, id, is_app: id == 1 };
+        let s = slow_tree_phone(move |o| {
+            (Duration::from_millis(150), archive::encode_attr_response(o, 0, Some("root"), &[]))
+        })
+        .await;
+        let (lines, _guard) = capture_ax_diag();
+        let (els, cutoff) = s.walk_report(obj(1), 100, Duration::from_secs(2), 0).await.unwrap();
+        assert_eq!(cutoff, None);
+        assert_eq!(els.len(), 1);
+        let lines = lines.lock().unwrap().clone();
+        println!("slow walk INFO: {lines:?}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).expect("walk diag line");
+        assert!(diag_field(walk, "first_reply_ms").is_some_and(|v| v >= 100), "{walk}");
+        assert!(diag_field(walk, "recv_ms").is_some_and(|v| v >= 100), "{walk}");
+        assert!(diag_field(walk, "write_ms").is_some_and(|v| v < 100), "{walk}");
+    }
+
+    /// Silence sample: an unanswered request and an unanswered walk both log their timeout
+    /// phase/cutoff instead of vanishing, with the same errors as before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_diag_silence_sample_logs_timeout_phase() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        let (lines, _guard) = capture_ax_diag();
+        let err = s
+            .request_within(request::FRONTMOST_APP, None, &[], Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AxError::Timeout(_)), "{err:?}");
+        let obj = ObjectRef { pid: 9, id: 1, is_app: true };
+        let (els, cutoff) = s.walk_report(obj, 100, Duration::from_millis(150), 0).await.unwrap();
+        assert!(els.is_empty());
+        assert_eq!(cutoff, Some(WalkCutoff::Timeout));
+        let lines = lines.lock().unwrap().clone();
+        println!("silence INFO: {lines:?}");
+        let req = lines.iter().find(|l| l.contains("ax_diag req")).expect("req diag line");
+        assert!(req.contains("op=frontmost_app") && req.contains("outcome=timeout_reply"), "{req}");
+        assert!(diag_field(req, "reply_ms").is_some_and(|v| v >= 100), "{req}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).expect("walk diag line");
+        assert!(walk.contains("cutoff=timeout") && walk.contains("replies=0"), "{walk}");
+        assert!(diag_field(walk, "first_reply_ms").is_none(), "no first reply: {walk}");
+    }
+
+    /// Cancel sample: dropping an in-flight request/walk (outer deadline) still logs
+    /// outcome=cancel with the phase/counters reached, and abandonment is unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_diag_cancel_sample_logs_unfinished_stage() {
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let s = phone(rx).await;
+        let (lines, _guard) = capture_ax_diag();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(80), s.request(request::FRONTMOST_APP, None, &[])).await;
+        assert!(cancelled.is_err());
+        assert!(s.is_closed(), "abandoned as before");
+        let (_keep2, rx2) = tokio::sync::oneshot::channel();
+        let s2 = phone(rx2).await;
+        let obj = ObjectRef { pid: 9, id: 1, is_app: true };
+        let cancelled_walk =
+            tokio::time::timeout(Duration::from_millis(80), s2.walk_report(obj, 100, Duration::from_secs(5), 0))
+                .await;
+        assert!(cancelled_walk.is_err());
+        assert!(s2.is_closed(), "walk abandonment unchanged");
+        let lines = lines.lock().unwrap().clone();
+        println!("cancel INFO: {lines:?}");
+        let req = lines.iter().find(|l| l.contains("ax_diag req")).expect("req diag line");
+        assert!(req.contains("outcome=cancel") && req.contains("phase=reply"), "{req}");
+        let walk = lines.iter().find(|l| l.contains("ax_diag walk")).expect("walk diag line");
+        assert!(walk.contains("outcome=cancel") && walk.contains("sent=1") && walk.contains("replies=0"), "{walk}");
     }
 
     /// A request dropped halfway (a background check that gave way to an action) leaves the stream in an unknown

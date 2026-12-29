@@ -77,9 +77,19 @@ impl Daemon {
                 .into());
             }
         } else {
-            self.ensure_unlocked(g).await?;
+            let t0 = Instant::now();
+            let diag = AxDiagStage::new("list_ensure_unlocked");
+            let unlocked = self.ensure_unlocked(g).await;
+            diag.finish(if unlocked.is_ok() { "ok" } else { "err" });
+            unlocked?;
+            tracing::info!("ax_diag list_elements ensure_unlocked_ms={}", t0.elapsed().as_millis());
         }
-        let tree = self.tree(g, max_age).await?;
+        let tree_t0 = Instant::now();
+        let diag = AxDiagStage::new("list_tree");
+        let tree = self.tree(g, max_age).await;
+        diag.finish(if tree.is_ok() { "ok" } else { "err" });
+        let tree = tree?;
+        tracing::info!("ax_diag list_elements tree_ms={} elements={}", tree_t0.elapsed().as_millis(), tree.elements.len());
         let els = &tree.elements;
         let shown: Vec<&elements::Element> =
             if filter.is_empty() { els.iter().collect() } else { elements::filter(els, filter) };

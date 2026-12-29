@@ -87,14 +87,23 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
 ) -> std::result::Result<Out, AxRetryErr> {
     let (mut restarted, mut rebuilt, mut confirmed_unanswered) = (false, false, false);
     let mut confirming_next = false;
+    let mut attempt_no = 0u32;
     loop {
+        attempt_no += 1;
         let confirming = std::mem::take(&mut confirming_next);
+        let diag = AxDiagStage::attempt(attempt_no, confirming);
         let r = match ops.attempt(confirming).await {
             Ok(r) => r,
-            Err(e) => return Err(AxRetryErr::Tunnel(e)),
+            Err(e) => {
+                diag.finish("tunnel_err");
+                return Err(AxRetryErr::Tunnel(e));
+            }
         };
+        diag.finish(if r.is_ok() { "ok" } else { "err" });
         if super::tunnel_needs_rebuild(&r, true) {
+            let diag = AxDiagStage::new("retry_drop_tunnel");
             ops.drop_tunnel().await;
+            diag.finish("ok");
             if !std::mem::replace(&mut rebuilt, true) {
                 // the action goes on and succeeds, only later: without this line nothing says why it took long
                 if let Err(e) = &r {
@@ -126,7 +135,10 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
                 );
                 continue;
             }
-            if ops.restart_stuck_ax(kind, &why.to_string()).await {
+            let diag = AxDiagStage::new("retry_restart_ax");
+            let did_restart = ops.restart_stuck_ax(kind, &why.to_string()).await;
+            diag.finish(if did_restart { "ok" } else { "not_restarted" });
+            if did_restart {
                 restarted = true;
                 continue;
             }
@@ -169,11 +181,22 @@ impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
         &mut self,
         confirming: bool,
     ) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
-        let t = self.daemon.ensure_tunnel(self.g, &self.device).await?;
+        let ensure_t0 = Instant::now();
+        let diag = AxDiagStage::new("ensure_tunnel");
+        let t = self.daemon.ensure_tunnel(self.g, &self.device).await;
+        diag.finish(if t.is_ok() { "ok" } else { "err" });
+        let t = t?;
+        let ensure_ms = ensure_t0.elapsed().as_millis();
         let connect_wait = confirming.then(|| t.ax_request_timeout());
+        let call_t0 = Instant::now();
+        let diag = AxDiagStage::new("ax_call");
         let r = self.call.run(t, connect_wait).await;
+        diag.finish(if r.is_ok() { "ok" } else { "err" });
+        tracing::info!("ax_diag ensure_tunnel_ms={} call_ms={} ok={}", ensure_ms, call_t0.elapsed().as_millis(), r.is_ok());
         if r.is_err() {
+            let diag = AxDiagStage::new("close_ax");
             t.close_ax().await;
+            diag.finish("ok");
         }
         self.g.session.ax_used = Some(Instant::now());
         Ok(r)
@@ -984,8 +1007,14 @@ impl Daemon {
         // on timeout report no alert, as a failed check already does to the caller.
         let t0 = Instant::now();
         let check = async {
-            let screen = self.ax_alert_snapshot(g, Duration::from_secs(1)).await?;
-            let tree = self.snapshot_tree(g, &screen).await?;
+            let diag = AxDiagStage::new("alert_snapshot");
+            let screen = self.ax_alert_snapshot(g, Duration::from_secs(1)).await;
+            diag.finish(if screen.is_ok() { "ok" } else { "err" });
+            let screen = screen?;
+            let diag = AxDiagStage::new("alert_render");
+            let tree = self.snapshot_tree(g, &screen).await;
+            diag.finish(if tree.is_ok() { "ok" } else { "err" });
+            let tree = tree?;
             Ok::<_, crate::error::Error>(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
                 Some(text) => (alert_msg(&text), Some(text)),
                 None => (String::new(), None),
@@ -993,7 +1022,10 @@ impl Daemon {
         };
         let r = match tokio::time::timeout(Duration::from_millis(1200), check).await {
             Ok(r) => r,
-            Err(_) => Ok((String::new(), None)),
+            Err(_) => {
+                tracing::info!("ax_diag stage=alert_timeout outcome=deadline");
+                Ok((String::new(), None))
+            }
         };
         tracing::info!("tap timing alert_check={}ms", t0.elapsed().as_millis());
         r

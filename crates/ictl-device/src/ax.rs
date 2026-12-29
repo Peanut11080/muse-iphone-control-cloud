@@ -23,6 +23,42 @@ const WALK_BUDGET: Duration = Duration::from_secs(4);
 const OVERLAY_LIMIT: usize = 80;
 const OVERLAY_BUDGET: Duration = Duration::from_secs(2);
 
+/// Diagnostic-only stage timer (INFO, counts/flags only, no screen text or identifiers):
+/// a dropped future still reports the stage it was cancelled in.
+struct AxStageDiag {
+    stage: &'static str,
+    started: tokio::time::Instant,
+    outcome: &'static str,
+    extra: String,
+}
+
+impl AxStageDiag {
+    fn new(stage: &'static str) -> Self {
+        Self { stage, started: tokio::time::Instant::now(), outcome: "cancel", extra: String::new() }
+    }
+    // Consume the guard so its Drop records the boundary, not the surrounding scope.
+    fn finish(mut self, outcome: &'static str, extra: String) {
+        self.outcome = outcome;
+        self.extra = extra;
+    }
+}
+
+impl Drop for AxStageDiag {
+    fn drop(&mut self) {
+        if self.extra.is_empty() {
+            tracing::info!("ax_diag stage={} outcome={} elapsed_ms={}", self.stage, self.outcome, self.started.elapsed().as_millis());
+        } else {
+            tracing::info!(
+                "ax_diag stage={} outcome={} elapsed_ms={} {}",
+                self.stage,
+                self.outcome,
+                self.started.elapsed().as_millis(),
+                self.extra
+            );
+        }
+    }
+}
+
 impl From<ictl_ax::AxError> for DeviceError {
     fn from(e: ictl_ax::AxError) -> Self {
         match e {
@@ -225,9 +261,9 @@ impl Tunnel {
             })?;
             // the tunnel's own connect has no time limit: one that doesn't come is the tunnel's fault (a timeout, the
             // tunnel is rebuilt), not the accessibility daemon's
+            let port_diag = AxStageDiag::new("ax_port_connect");
             let adapter = &mut self.adapter;
-            let stream: Box<dyn ReadWrite> = Box::new(
-                limit(
+            let stream_res = limit(
                     ictl_l10n::text!("连接无障碍服务的端口", "connect to the accessibility service's port"),
                     rem1.min(PORT_WAIT),
                     async {
@@ -240,14 +276,18 @@ impl Tunnel {
                         })
                     },
                 )
-                .await?,
-            );
+                .await;
+            port_diag.finish(if stream_res.is_ok() { "ok" } else { "err" }, String::new());
+            let stream: Box<dyn ReadWrite> = Box::new(stream_res?);
             let rem2 = remaining_budget(deadline, Instant::now()).ok_or_else(|| DeviceError::AxUnanswered {
                 why: ictl_l10n::text!("连接无障碍服务", "connect to the accessibility service"),
                 handshake: true,
             })?;
             let hs_wait = rem2.min(self.ax_connect_wait());
-            let s = AxSession::connect(stream, hs_wait).await?.with_request_timeout(self.ax_request_timeout);
+            let hs_diag = AxStageDiag::new("ax_handshake");
+            let s_res = AxSession::connect(stream, hs_wait).await;
+            hs_diag.finish(if s_res.is_ok() { "ok" } else { "err" }, String::new());
+            let s = s_res?.with_request_timeout(self.ax_request_timeout);
             if let Err(e) = self.check_lease() {
                 s.close().await;
                 return Err(e);
@@ -294,7 +334,13 @@ impl Tunnel {
         let reused = self.ax_open();
         let walk_budget = self.ax_walk_budget();
         let (mut app, walk_deadline, (mut elements, mut app_cutoff)) = {
-            let s = self.ax_within(Instant::now() + connect_wait).await?;
+            let open_diag = AxStageDiag::new("ax_session_open");
+            let s_res = self.ax_within(Instant::now() + connect_wait).await;
+            open_diag.finish(
+                if s_res.is_ok() { "ok" } else { "err" },
+                format!("ctx=screen reused={reused}"),
+            );
+            let s = s_res?;
             let app = frontmost(s, wait).await?;
             let walk_deadline = Instant::now() + walk_budget;
             (app, walk_deadline, s.walk_report(app, WALK_LIMIT, walk_budget, 0).await?)
@@ -309,6 +355,7 @@ impl Tunnel {
         if should_reconnect_ax(elements.len(), app_cutoff, reused, self.ax_cache.ax_empty_pid, app.pid, now)
             && let Some(rem) = remaining_budget(walk_deadline, now)
         {
+            let retry_diag = AxStageDiag::new("ax_walk_retry");
             tracing::debug!("remoteAXService: app {} reads empty, reconnecting ({rem:?} budget left)", app.pid);
             let prev_app = app;
             let prev_els = elements;
@@ -337,13 +384,18 @@ impl Tunnel {
                         elements = prev_els;
                         app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
                     }
-                    RetryErrAction::Return(err) => return Err(err),
+                    RetryErrAction::Return(err) => {
+                        retry_diag.finish("err", String::new());
+                        return Err(err);
+                    }
                 },
             }
+            retry_diag.finish("ok", format!("elements={}", elements.len()));
         }
         if let Some(reason) = app_cutoff {
             tracing::debug!("remoteAXService: walk cut ({reason:?}) at {} elements", elements.len());
         }
+        // (ax_walk_retry guard, when taken, drops at the end of its block above)
         if elements.is_empty() && !(had_initial_elements && app_cutoff == Some(ictl_ax::WalkCutoff::Timeout)) {
             tracing::debug!("remoteAXService: app {} reads no elements on a new session either", app.pid);
             return Err(nothing_read());
@@ -396,7 +448,10 @@ impl Tunnel {
         let mut sb = self.springboard_pid().await;
         let reused = self.ax_open();
         let mut app = {
-            let s = self.ax_within(Instant::now() + connect_wait).await?;
+            let open_diag = AxStageDiag::new("ax_session_open");
+            let s_res = self.ax_within(Instant::now() + connect_wait).await;
+            open_diag.finish(if s_res.is_ok() { "ok" } else { "err" }, format!("ctx=alert reused={reused}"));
+            let s = s_res?;
             frontmost(s, wait).await?
         };
         if sb != Some(app.pid) {
@@ -431,6 +486,7 @@ impl Tunnel {
         if should_reconnect_ax(elements.len(), app_cutoff, reused, None, app.pid, now)
             && let Some(rem) = remaining_budget(walk_deadline, now)
         {
+            let retry_diag = AxStageDiag::new("ax_alert_retry");
             tracing::debug!(
                 "remoteAXService: SpringBoard {} reads empty on alert check, reconnecting ({rem:?} budget left)",
                 app.pid
@@ -481,7 +537,10 @@ impl Tunnel {
                         Ok(ok) => ok,
                         Err(e) => match resolve_retry_err(prev_els.is_empty(), walk_deadline, Instant::now(), e) {
                             RetryErrAction::KeepPrevious => (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout)),
-                            RetryErrAction::Return(err) => return Err(err),
+                            RetryErrAction::Return(err) => {
+                        retry_diag.finish("err", String::new());
+                        return Err(err);
+                    }
                         },
                     };
                     (app, elements, app_cutoff) =
@@ -493,9 +552,13 @@ impl Tunnel {
                         elements = prev_els;
                         app_cutoff = Some(ictl_ax::WalkCutoff::Timeout);
                     }
-                    RetryErrAction::Return(err) => return Err(err),
+                    RetryErrAction::Return(err) => {
+                        retry_diag.finish("err", String::new());
+                        return Err(err);
+                    }
                 },
             }
+            retry_diag.finish("ok", format!("elements={}", elements.len()));
         }
         if elements.is_empty() && !(had_initial_elements && app_cutoff == Some(ictl_ax::WalkCutoff::Timeout)) {
             return Err(nothing_read());
@@ -648,12 +711,22 @@ impl Tunnel {
 
     /// SpringBoard's process, looked up again [`SPRINGBOARD_RECHECK`] after it was found
     async fn springboard_pid(&mut self) -> Option<i64> {
+        let diag = AxStageDiag::new("ax_sb_pid");
         let now = Instant::now();
         if let Some(pid) = self.ax_cache.fresh_pid(now) {
+            diag.finish("ok", "cached=true found=true".to_string());
             return Some(pid);
         }
-        let procs = self.processes().await.ok()?;
-        self.ax_cache.observe_processes(&procs, Instant::now())
+        let procs = match self.processes().await {
+            Ok(p) => p,
+            Err(_) => {
+                diag.finish("err", "cached=false found=false".to_string());
+                return None;
+            }
+        };
+        let found = self.ax_cache.observe_processes(&procs, Instant::now());
+        diag.finish("ok", format!("cached=false found={}", found.is_some()));
+        found
     }
 }
 
@@ -703,6 +776,8 @@ impl OverlayFetchOps for TunnelOverlayOps<'_> {
 /// `deadline`, and retries once if (and only if) the PID changed; live roots with unreadable children return `Ok`
 /// directly without re-querying.
 async fn run_overlays_report_until<Ops: OverlayFetchOps>(app_pid: i64, deadline: Instant, mut ops: Ops) -> AxOverlays {
+    let diag = AxStageDiag::new("ax_overlay");
+    let mut attempts = 0u32;
     let mut tried = None;
     let (elements, cutoff) = loop {
         let Some(rem) = remaining_budget(deadline, Instant::now()) else {
@@ -733,6 +808,7 @@ async fn run_overlays_report_until<Ops: OverlayFetchOps>(app_pid: i64, deadline:
         if remaining_budget(deadline, Instant::now()).is_none() {
             break (Vec::new(), Some(ictl_ax::WalkCutoff::Timeout));
         }
+        attempts += 1;
         match ops.walk_overlays(sb, deadline).await {
             Ok(r) => break r,
             Err(e) => {
@@ -747,6 +823,19 @@ async fn run_overlays_report_until<Ops: OverlayFetchOps>(app_pid: i64, deadline:
             }
         }
     };
+    diag.finish(
+        "ok",
+        format!(
+            "attempts={attempts} elements={} cutoff={}",
+            elements.len(),
+            cutoff.map_or("-", |c| match c {
+                ictl_ax::WalkCutoff::ElementLimit => "element_limit",
+                ictl_ax::WalkCutoff::Timeout => "timeout",
+                ictl_ax::WalkCutoff::DepthLimit => "depth_limit",
+                ictl_ax::WalkCutoff::Unreadable => "unreadable",
+            })
+        ),
+    );
     AxOverlays { elements, cutoff, springboard_pid: ops.cache().pid() }
 }
 
@@ -938,6 +1027,18 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     s: &ictl_ax::Session<S>,
     deadline: tokio::time::Instant,
 ) -> Result<ObjectRef> {
+    let diag = AxStageDiag::new("ax_frontmost");
+    let mut attempts = 0u32;
+    let r = frontmost_until_counted(s, deadline, &mut attempts).await;
+    diag.finish(if r.is_ok() { "ok" } else { "err" }, format!("attempts={attempts}"));
+    r
+}
+
+async fn frontmost_until_counted<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    s: &ictl_ax::Session<S>,
+    deadline: tokio::time::Instant,
+    attempts: &mut u32,
+) -> Result<ObjectRef> {
     let mut last_protocol_err: Option<String> = None;
     loop {
         let Some(rem) = remaining_budget_tokio(deadline, tokio::time::Instant::now()) else {
@@ -946,6 +1047,7 @@ async fn frontmost_until<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
                 None => s.frontmost_app_within(Duration::ZERO).await.map_err(DeviceError::from),
             };
         };
+        *attempts += 1;
         match s.frontmost_app_within(rem).await {
             Ok(app) => return Ok(app),
             Err(ictl_ax::AxError::Protocol(e)) => {
@@ -985,6 +1087,114 @@ mod wedge_tests {
         assert!(is_springboard_front(Some(42), 42));
         assert!(!is_springboard_front(Some(42), 99));
         assert!(!is_springboard_front(None, 42));
+    }
+
+
+    fn capture_ax_diag() -> (std::sync::Arc<std::sync::Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        use std::sync::{Arc, Mutex};
+        use tracing::{Event, Metadata, Subscriber};
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "message" {
+                    self.0 = format!("{v:?}");
+                }
+            }
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                if f.name() == "message" {
+                    self.0 = v.to_owned();
+                }
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, m: &Metadata<'_>) -> bool {
+                *m.level() <= tracing::Level::INFO
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut m = Message(String::new());
+                event.record(&mut m);
+                if m.0.contains("ax_diag") {
+                    self.0.lock().unwrap().push(m.0);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Capture(lines.clone()));
+        (lines, guard)
+    }
+
+    /// Stage guard: finished stages log ok with flags; a future dropped mid-stage logs
+    /// outcome=cancel instead of vanishing (the alert-deadline shape).
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_stage_diag_records_ok_and_cancel() {
+        let (lines, _guard) = capture_ax_diag();
+        let done = AxStageDiag::new("ax_session_open");
+        done.finish("ok", "ctx=screen reused=false".to_string());
+        let cancelled = tokio::time::timeout(Duration::from_millis(60), async {
+            let _stage = AxStageDiag::new("ax_overlay");
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(cancelled.is_err());
+        let lines = lines.lock().unwrap().clone();
+        println!("stage INFO: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("stage=ax_session_open") && l.contains("outcome=ok")
+            && l.contains("reused=false")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("stage=ax_overlay") && l.contains("outcome=cancel")), "{lines:?}");
+    }
+
+    // A completed timer must report at finish, not when the surrounding scope exits.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn audit_ax_stage_finish_excludes_next_stage() {
+        let (lines, _guard) = capture_ax_diag();
+        let logged_at_finish;
+        {
+            let stage = AxStageDiag::new("ax_session_open");
+            tokio::time::advance(Duration::from_millis(50)).await;
+            stage.finish("ok", "ctx=screen reused=false".to_string());
+            logged_at_finish = lines.lock().unwrap().iter().any(|l| l.contains("stage=ax_session_open"));
+            tokio::time::advance(Duration::from_millis(500)).await;
+        }
+        let lines = lines.lock().unwrap().clone();
+        println!("stage timing INFO: {lines:?}, immediate={logged_at_finish}");
+        assert!(logged_at_finish && lines.iter().any(|l| l.contains("elapsed_ms=50 ")), "{lines:?}");
+    }
+
+    /// Silent frontmost: the stage line carries the attempt count and the request line
+    /// the reply phase, so a stall is attributable without another request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ax_frontmost_diag_records_attempts_on_silence() {
+        use tokio::io::AsyncWriteExt;
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = ictl_ax::dtx::read_frame(&mut r).await {
+                if f.selector().as_deref() == Some("deviceAPIVersion") {
+                    let rep = ictl_ax::dtx::reply(&f, Some(plist::Value::Integer(7u64.into())));
+                    let _ = w.write_all(&rep).await;
+                }
+            }
+        });
+        let session = ictl_ax::Session::connect(ours, Duration::from_secs(2)).await.unwrap();
+        let (lines, _guard) = capture_ax_diag();
+        let err = frontmost_until(&session, tokio::time::Instant::now() + Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DeviceError::AxUnanswered { .. }), "{err:?}");
+        let lines = lines.lock().unwrap().clone();
+        println!("frontmost silence INFO: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("stage=ax_frontmost") && l.contains("attempts=1")
+            && l.contains("outcome=err")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("ax_diag req") && l.contains("op=frontmost_app")), "{lines:?}");
+        server.abort();
     }
 
     /// remoteAXService not answering is an error of its own (the daemon restarts axauditd for it), carrying structured

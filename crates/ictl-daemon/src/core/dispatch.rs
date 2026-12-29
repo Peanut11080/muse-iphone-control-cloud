@@ -144,9 +144,42 @@ impl Daemon {
         gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
         counted: bool,
     ) -> Result<tokio::sync::MutexGuard<'a, T>, Response> {
+        self.lock_admitted_bounded(lock, req, admission, queued_at, gone, counted, None).await
+    }
+
+    /// [`Self::lock_admitted`] with a queueing budget (`budget` from
+    /// `queued_at`): expiry releases only this waiter. The lock owner
+    /// (e.g. a supervision round rebuilding a tunnel) is never
+    /// cancelled, and no other request is touched. A task pause still
+    /// resets `queued_at` after `wait_running`, so paused time does
+    /// not consume the budget.
+    pub(crate) async fn lock_admitted_bounded<'a, T>(
+        &self,
+        lock: &'a Mutex<T>,
+        req: &Request,
+        admission: &ictl_tasks::Admission,
+        queued_at: &mut Instant,
+        gone: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+        counted: bool,
+        budget: Option<Duration>,
+    ) -> Result<tokio::sync::MutexGuard<'a, T>, Response> {
         loop {
             let waiting = counted.then(|| Waiting::new(self));
-            let g = acquire(lock, gone).await?;
+            let acquired = match budget {
+                Some(budget) => {
+                    let deadline = *queued_at + budget;
+                    match tokio::time::timeout_at(deadline.into(), acquire(lock, gone)).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            drop(waiting);
+                            return Err(Response::error(crate::tools::screenshot_deadline_error().to_string())
+                                .with_failure(Delivery::NotSent, FailureStage::Preflight));
+                        }
+                    }
+                }
+                None => acquire(lock, gone).await,
+            };
+            let g = acquired?;
             drop(waiting);
             match self.preflight_task_check(req, admission, gone) {
                 TaskCheck::Admitted => return Ok(g),
@@ -649,7 +682,14 @@ impl Daemon {
             }
         } else {
             // still let through now that it holds the lock: the task may have been paused or taken over meanwhile
-            match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
+            // A screenshot's 13 s budget starts at arrival: queueing
+            // behind a supervision round must expire the waiter, not
+            // sit outside the deadline. Only the waiter is released.
+            let budget = matches!(req, Request::Screenshot { .. }).then_some(crate::tools::SCREENSHOT_DEADLINE);
+            match self
+                .lock_admitted_bounded(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true, budget)
+                .await
+            {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
@@ -725,7 +765,7 @@ impl Daemon {
                 // counts as closed and is opened again (`ictl_ax::Session`); a check doesn't restart the phone's
                 // accessibility daemon either, that is for actions to decide
                 let check =
-                    BACKGROUND.scope(true, Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)));
+                    BACKGROUND.scope(true, Box::pin(self.dispatch(g, req, view, ctx.watched, queued_at, &mut may_continue)));
                 tokio::select! {
                     r = check => r.with_device(response_device(g)),
                     () = action => gave_way(),
@@ -763,7 +803,7 @@ impl Daemon {
                 }
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let dispatch_fut = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue));
+            let dispatch_fut = Box::pin(self.dispatch(g, req, view, ctx.watched, queued_at, &mut may_continue));
             let r = match gone_inflight.as_mut() {
                 Some(gone_rx) => tokio::select! {
                     biased;
@@ -802,6 +842,7 @@ impl Daemon {
         req: Request,
         view: Option<&str>,
         watched: bool,
+        queued_at: Instant,
         may_continue: &mut (dyn FnMut(&Request) -> bool + Send),
     ) -> Response {
         // what the text reports, for clients that act on it (Response::Text.outcome)
@@ -822,7 +863,7 @@ impl Daemon {
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
             Request::Screenshot { region, max_age_ms } => {
                 let r =
-                    self.screenshot(g, region, Duration::from_millis(max_age_ms)).await.unwrap_or_else(Response::error);
+                    self.screenshot_queued(g, region, Duration::from_millis(max_age_ms), queued_at).await.unwrap_or_else(Response::error);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
