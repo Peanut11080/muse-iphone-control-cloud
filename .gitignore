@@ -31,3 +31,7 @@ THIRD_PARTY_LICENSES.html
 # 配对文件与日志，绝不进仓库
 *pairing*.plist
 *.log
+
+*.rppair
+*pairing*.plist.*
+__pycache__/

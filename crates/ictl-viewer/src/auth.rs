@@ -65,7 +65,7 @@ impl Role {
 }
 
 /// A token in [`TOKENS_FILE`]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub role: Role,
@@ -73,6 +73,12 @@ pub struct Entry {
     /// Unix seconds
     #[serde(default)]
     pub created: u64,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry").field("role", &self.role).field("created", &self.created).finish_non_exhaustive()
+    }
 }
 
 pub fn tokens_file(data_dir: &Path) -> PathBuf {
@@ -124,7 +130,12 @@ fn read_stamped(data_dir: &Path) -> anyhow::Result<Option<(Vec<Entry>, Option<St
         Err(e) => return Err(anyhow::Error::new(e).context(file.display().to_string())),
     };
     let m = f.metadata()?;
-    let stamp = m.modified().ok().map(|modified| Stamp { modified, len: m.len(), ino: m.ino() });
+    let stamp = m.modified().ok().map(|modified| Stamp {
+        modified,
+        len: m.len(),
+        ino: m.ino(),
+        changed: (m.ctime(), m.ctime_nsec()),
+    });
     let mut b = Vec::new();
     f.read_to_end(&mut b)?;
     let v: Vec<Entry> = serde_json::from_slice(&b).with_context(|| file.display().to_string())?;
@@ -264,12 +275,21 @@ pub fn task_token_key(token: &str) -> String {
 
 /// How a request authenticated, used by [`Auth::knows`] to re-verify open streams without conflating
 /// browser session cookies (which carry a 30-day server-side TTL) with program Bearer tokens.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum AuthProof {
     /// Timestamped `v3` browser session cookie (`<issued_unix_secs>.<hmac_hex>`).
     CookieV3(String),
     /// `Authorization: Bearer <token>`, re-checked via [`Who::principal`].
     Bearer,
+}
+
+impl std::fmt::Debug for AuthProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CookieV3(_) => "CookieV3([redacted])",
+            Self::Bearer => "Bearer",
+        })
+    }
 }
 
 /// Who a request is logged in as
@@ -398,12 +418,13 @@ struct Stamp {
     modified: SystemTime,
     len: u64,
     ino: u64,
+    changed: (i64, i64),
 }
 
 fn stamp(data_dir: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(tokens_file(data_dir)).ok()?;
-    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: m.ino() })
+    Some(Stamp { modified: m.modified().ok()?, len: m.len(), ino: m.ino(), changed: (m.ctime(), m.ctime_nsec()) })
 }
 
 pub struct Auth {
@@ -433,8 +454,16 @@ impl Auth {
 
     /// The tokens in `data_dir` ([`load`]), for the viewer `scope` says
     pub fn load_for(data_dir: &Path, scope: Scope) -> anyhow::Result<Self> {
-        let known = load(data_dir)?.into_iter().map(|e| Known::of(e, &scope)).collect();
-        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified: stamp(data_dir), generation: 1 }, scope))
+        // Never combine one file's tokens with a replacement file's stamp, even during first start.
+        let (entries, modified) = match read_stamped(data_dir)? {
+            Some(snapshot) => snapshot,
+            None => {
+                load(data_dir)?;
+                read_stamped(data_dir)?.context("viewer tokens disappeared during initialization")?
+            }
+        };
+        let known = entries.into_iter().map(|e| Known::of(e, &scope)).collect();
+        Ok(Self::with(Some(data_dir.to_owned()), Tokens { known, modified, generation: 1 }, scope))
     }
 
     /// These tokens and no file
@@ -457,15 +486,24 @@ impl Auth {
         }
     }
 
-    /// The tokens, read again if the file changed. A file that can't be read leaves them as they were
+    /// The tokens, read again if the file changed. An unavailable store invalidates cached access until restored.
     fn tokens(&self) -> std::sync::MutexGuard<'_, Tokens> {
         let mut t = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(dir) = &self.data_dir
-            && stamp(dir) != t.modified
-            && let Ok(Some((v, modified))) = read_stamped(dir)
+            && (stamp(dir) != t.modified || (t.modified.is_none() && !t.known.is_empty()))
         {
-            let generation = t.generation.saturating_add(1);
-            *t = Tokens { known: v.into_iter().map(|e| Known::of(e, &self.scope)).collect(), modified, generation };
+            match read_stamped(dir) {
+                Ok(Some((v, modified))) => {
+                    t.known = v.into_iter().map(|e| Known::of(e, &self.scope)).collect();
+                    t.modified = modified;
+                }
+                _ if t.modified.is_some() || !t.known.is_empty() => {
+                    t.known.clear();
+                    t.modified = None;
+                }
+                _ => return t,
+            }
+            t.generation = t.generation.saturating_add(1);
         }
         t
     }
@@ -507,11 +545,21 @@ impl Auth {
 
     fn check_at(&self, head: &[u8], now: u64) -> Verdict {
         let text = String::from_utf8_lossy(head);
-        let mut bearer = None;
-        for line in text.split("\r\n").skip(1) {
-            let Some((k, v)) = line.split_once(':') else { continue };
-            let k = k.trim();
-            if k.eq_ignore_ascii_case("cookie") {
+        // Explicit credentials take precedence over ambient cookies in either header order.
+        let headers = text.split("\r\n").skip(1).filter_map(|line| line.split_once(':'));
+        let mut auth = headers.clone().filter(|(k, _)| k.trim().eq_ignore_ascii_case("authorization"));
+        if let Some((_, value)) = auth.next() {
+            if auth.next().is_some() {
+                return self.failed();
+            }
+            let value = value.trim();
+            if value.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("bearer ")) {
+                return self.try_token(&value[7..]);
+            }
+            return Verdict::Missing;
+        }
+        for (k, v) in headers {
+            if k.trim().eq_ignore_ascii_case("cookie") {
                 let ours = v.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == self.cookie);
                 if let Some((_, v)) = ours {
                     let cookie = v.trim();
@@ -519,17 +567,9 @@ impl Auth {
                         return Verdict::Ok(k.who(AuthProof::CookieV3(cookie.to_owned())));
                     }
                 }
-            } else if k.eq_ignore_ascii_case("authorization") {
-                let v = v.trim();
-                if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
-                    bearer = Some(v[7..].trim().to_owned());
-                }
             }
         }
-        match bearer {
-            Some(t) => self.try_token(&t),
-            None => Verdict::Missing,
-        }
+        Verdict::Missing
     }
 
     /// A token someone typed or sent: right, or wrong (counted; [`Verdict::Limited`] after too many)
@@ -563,6 +603,15 @@ impl Auth {
         record_failure(&self.task_failures)
     }
 
+    /// A concurrent renewal or name reuse must never issue a cookie for the replacement token.
+    pub(super) fn login_cookie(&self, who: &Who, secure: bool) -> Option<String> {
+        let tokens = self.tokens();
+        let key = tokens.known.iter().find(|k| {
+            k.name == who.name && k.role == who.role && ictl_protocol::constant_time_eq(&k.principal, &who.principal)
+        })?;
+        Some(self.cookie_header(key.issue_v3(unix_now()), secure))
+    }
+
     /// `Set-Cookie` for a browser that logged in with the token named `name`; `secure` over HTTPS (the browser then
     /// only sends it there). Issues a timestamped `v3` cookie enforced server-side for `SESSION_DAYS` days.
     pub fn set_cookie(&self, name: &str, secure: bool) -> String {
@@ -571,6 +620,10 @@ impl Auth {
 
     fn set_cookie_at(&self, name: &str, secure: bool, now: u64) -> String {
         let session = self.tokens().known.iter().find(|k| k.name == name).map(|k| k.issue_v3(now)).unwrap_or_default();
+        self.cookie_header(session, secure)
+    }
+
+    fn cookie_header(&self, session: String, secure: bool) -> String {
         format!(
             "{}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{}",
             self.cookie,
@@ -706,6 +759,64 @@ mod tests {
     fn who(name: &str, role: Role, bearer: bool) -> Verdict {
         let proof = if bearer { AuthProof::Bearer } else { AuthProof::CookieV3(String::new()) };
         Verdict::Ok(Who { name: name.into(), role, bearer, principal: String::new(), proof })
+    }
+
+    #[test]
+    fn store_loss_revokes_cached_access_and_recovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = Auth::load(tmp.path(), 8202).unwrap();
+        let owner = get(tmp.path(), OWNER).unwrap();
+        let file = tokens_file(tmp.path());
+        for corrupt in [false, true] {
+            let Verdict::Ok(w) = auth.try_token(&owner.token) else { panic!("owner") };
+            let generation = auth.generation();
+            if corrupt {
+                std::fs::write(&file, b"[").unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            assert!(!auth.knows(&w));
+            assert_eq!(auth.try_token(&owner.token), Verdict::Wrong);
+            let (next, active) = auth.active_principals_with_generation();
+            assert!(active.is_empty() && next > generation);
+            assert_eq!(auth.generation(), next);
+            save(tmp.path(), std::slice::from_ref(&owner)).unwrap();
+            assert!(auth.knows(&w));
+        }
+    }
+
+    #[test]
+    fn cookie_requires_original_login_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let view = add(tmp.path(), "screen", Role::View).unwrap();
+        let auth = Auth::load(tmp.path(), 8202).unwrap();
+        let Verdict::Ok(w) = auth.try_token(&view.token) else { panic!("view") };
+        let session = auth.login_cookie(&w, true).unwrap();
+        let pair = session.split(';').next().unwrap();
+        let checked = auth.check(&head(&[&format!("Cookie: {pair}")]));
+        assert_eq!(checked, who("screen", Role::View, false));
+        assert!(!format!("{checked:?}").contains(pair.split_once('=').unwrap().1));
+        assert!(!format!("{view:?}").contains(&view.token));
+        renew(tmp.path(), "screen").unwrap();
+        assert!(auth.login_cookie(&w, true).is_none());
+        remove(tmp.path(), "screen").unwrap();
+        add(tmp.path(), "screen", Role::Operate).unwrap();
+        assert!(auth.login_cookie(&w, true).is_none());
+    }
+
+    #[test]
+    fn explicit_credentials_do_not_inherit_cookie_permissions() {
+        let view = entry("tv", Role::View, 'b');
+        let bearer = format!("Authorization: Bearer {}", view.token);
+        let auth = Auth::fixed(vec![entry(OWNER, Role::Operate, 'a'), view], 8202);
+        let header = auth.set_cookie(OWNER, false);
+        let cookie = format!("Cookie: {}", header.split(';').next().unwrap());
+        for lines in [[cookie.as_str(), bearer.as_str()], [&bearer, &cookie]] {
+            assert_eq!(auth.check(&head(&lines)), who("tv", Role::View, true));
+        }
+        assert_eq!(auth.check(&head(&[&cookie, "Authorization: Bearer wrong"])), Verdict::Wrong);
+        assert_eq!(auth.check(&head(&[&bearer, &bearer])), Verdict::Wrong);
+        assert_eq!(auth.check(&head(&["Authorization: Beareré"])), Verdict::Missing);
     }
 
     #[test]

@@ -93,13 +93,14 @@ pub fn log(msg: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
         let _ = writeln!(f, "{secs} RemotePairing: {msg}");
     }
 }
 
-fn log_err(step: &str, e: &DeviceError) {
-    log(&format!("{step} FAILED: {e} [{e:?}]"));
+fn log_err(step: &str, _e: &DeviceError) {
+    log(&format!("{step} FAILED"));
 }
 
 /// Rebuild stage markers for latency alignment. Start markers matter most:
@@ -152,34 +153,46 @@ async fn load_or_generate() -> Result<(RpPairingFile, bool)> {
 
 async fn save(rpf: &RpPairingFile) -> Result<()> {
     let path = pairing_path();
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    // Atomic: temp file in the same directory, 0600, then rename over the target.
-    let tmp = path.with_extension("plist.tmp");
-    tokio::fs::write(&tmp, rpf.to_bytes()).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    tokio::fs::rename(&tmp, &path).await?;
+    let bytes = rpf.to_bytes();
+    tokio::task::spawn_blocking(move || save_bytes(&path, &bytes))
+        .await
+        .map_err(std::io::Error::other)??;
     Ok(())
+}
+
+fn save_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    ictl_fs::write_atomic_path(path, bytes, 0o600)
+}
+
+#[test]
+fn private_pairing_replacement_ignores_old_temp_symlink() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pairing.plist");
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"unchanged").unwrap();
+    symlink(&other, path.with_extension("plist.tmp")).unwrap();
+    for data in [b"one", b"two"] {
+        save_bytes(&path, data).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+    }
 }
 
 async fn dial(addr: SocketAddr, stage: &str, total: Instant) -> Result<TcpStream> {
     let stage_start = align_stage_start(stage, total);
-    log(&format!("TCP connect to {addr} ..."));
+    log("TCP connect ...");
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| DeviceError::Timeout("RemotePairing connect".into()))?
         .map_err(|e| {
-            log(&format!("TCP connect to {addr} FAILED: {e}"));
+            log("TCP connect FAILED");
             DeviceError::from(e)
         })?;
     let _ = stream.set_nodelay(true);
     align_stage_end(stage, total, stage_start);
-    log(&format!("TCP connected to {addr}"));
+    log("TCP connected");
     Ok(stream)
 }
 
@@ -262,8 +275,7 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
     let migratable = !fresh && !pinned && rpf.alt_irk.is_some() && rpf.peer_public_key.is_none();
     let partial = !migratable && (rpf.peer_public_key.is_some() != rpf.peer_identifier.is_some());
     log(&format!(
-        "fresh tunnel to {addr}: pairing file {} (fresh={fresh}, pinned={pinned}, migratable={migratable}, alt_irk={})",
-        pairing_path().display(),
+        "fresh tunnel (fresh={fresh}, pinned={pinned}, migratable={migratable}, alt_irk={})",
         rpf.alt_irk.is_some()
     ));
     if partial {
@@ -315,8 +327,7 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
             })?;
         align_stage_end("pair_verify_tofu", total, stage_start);
         log(&format!(
-            "Pair-Verify TOFU migration OK: peer_identifier={} peer_public_key={} signature_verified={}",
-            learned.peer_identifier,
+            "Pair-Verify TOFU migration OK: peer_public_key={} signature_verified={}",
             if learned.peer_public_key.is_some() { "learned" } else { "not in M2 envelope" },
             learned.signature_verified
         ));
@@ -350,7 +361,7 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
     }
     if !migratable && (fresh || !pinned) && !paired_on_disk() {
         save(&rpf).await?;
-        log(&format!("pairing file saved to {}", pairing_path().display()));
+        log("pairing file saved");
     }
     log("createListener ...");
     let stage_start = align_stage_start("create_listener", total);
@@ -392,7 +403,7 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
         .parse()
         .map_err(|_| DeviceError::Idevice("bad tunnel server address".into()))?;
     let rsd_port = tunnel.info.server_rsd_port;
-    log(&format!("tunnel up: client {client_ip}, server {server_ip}, RSD port {rsd_port}"));
+    log("tunnel up");
     let mut adapter = idevice::tcp::adapter::Adapter::new(Box::new(tunnel.into_inner()), client_ip, server_ip);
     adapter.set_mss((MTU as usize).min(8192).saturating_sub(60));
     let mut handle = adapter.to_async_handle();
@@ -425,19 +436,13 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
         .get("UniqueDeviceID")
         .and_then(|v| v.as_string())
         .map(str::to_owned);
-    log(&format!(
-        "RSD identity: UniqueDeviceID={} ProductType={} OSVersion={}",
-        rsd_udid.as_deref().unwrap_or("<missing>"),
-        handshake.properties.get("ProductType").and_then(|v| v.as_string()).unwrap_or("?"),
-        handshake.properties.get("OSVersion").and_then(|v| v.as_string()).unwrap_or("?"),
-    ));
     if let Ok(expected) = std::env::var(env::EXPECTED_UDID) {
         let expected = expected.trim();
         if !expected.is_empty()
             && !rsd_udid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(expected))
         {
             let e = DeviceError::IdentityVerification;
-            log_err(&format!("RSD UniqueDeviceID does not match ICTL_EXPECTED_UDID={expected}"), &e);
+            log_err("RSD UniqueDeviceID does not match ICTL_EXPECTED_UDID", &e);
             return Err(e);
         }
     } else {
@@ -446,8 +451,7 @@ async fn fresh_tunnel_inner() -> Result<(AdapterHandle, RsdHandshake)> {
     if migratable {
         save(&rpf).await?;
         log(&format!(
-            "migrated pairing file saved to {} (peer_identifier pinned, peer_public_key {})",
-            pairing_path().display(),
+            "migrated pairing file saved (peer_identifier pinned, peer_public_key {})",
             if rpf.peer_public_key.is_some() { "pinned" } else { "still absent" }
         ));
     }

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Local Linux cloud checks. No tools/call, device probe, settings sourcing or raw diagnostics."""
+import argparse
+import json
+import os
+import plistlib
+import re
+import select
+import signal
+import stat
+import subprocess
+import time
+from contextlib import contextmanager, suppress
+
+LIMIT = 1024 * 1024
+TIMEOUT = 5
+BINARY = "iphone-control"
+
+
+@contextmanager
+def child(*args):
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0) as p:
+        try:
+            yield p
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+
+def read(p, deadline, line=False):
+    data = bytearray()
+    while len(data) <= LIMIT:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+            raise TimeoutError
+        chunk = os.read(p.stdout.fileno(), 65536)
+        if not chunk:
+            if line:
+                raise ValueError
+            return bytes(data)
+        data.extend(chunk)
+        if line and b"\n" in chunk and len(data) <= LIMIT:
+            if not data.endswith(b"\n") or data.count(b"\n") != 1:
+                raise ValueError
+            return bytes(data)
+    raise ValueError
+
+
+def run(*args):
+    deadline = time.monotonic() + TIMEOUT
+    with child(*args) as p:
+        p.stdin.close()
+        data = read(p, deadline)
+        if p.wait(timeout=max(0, deadline - time.monotonic())):
+            raise ValueError
+        return data
+
+
+def mcp():
+    deadline = time.monotonic() + TIMEOUT
+    with child(BINARY, "mcp", "--local") as p:
+        def send(method, params, seq=None):
+            msg = dict(jsonrpc="2.0", method=method, params=params)
+            if seq is not None:
+                msg["id"] = seq
+            p.stdin.write(json.dumps(msg).encode() + b"\n")
+            if seq is not None:
+                reply = json.loads(read(p, deadline, line=True))
+                if (reply["jsonrpc"] != "2.0" or type(reply["id"]) is not int
+                        or reply["id"] != seq or "error" in reply):
+                    raise ValueError
+                return reply["result"]
+
+        init = send("initialize", dict(protocolVersion="2025-11-25", capabilities={},
+                    clientInfo=dict(name="cloud-doctor", version="1")), 1)
+        if not init["protocolVersion"] or not isinstance(init["capabilities"]["tools"], dict):
+            return False
+        send("notifications/initialized", {})
+        tools = send("tools/list", {}, 2)["tools"]
+        return isinstance(tools, list) and any(t["name"] == "iphone_screenshot" for t in tools)
+
+
+def pairing():
+    path = os.getenv("ICTL_RP_PAIRING_FILE", "/var/lib/iphone-control/rp-pairing.plist")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        meta = os.fstat(f.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or stat.S_IMODE(meta.st_mode) != 0o600):
+            return False
+        data = f.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        return False
+    record = plistlib.loads(data)
+    return (all(isinstance(record[k], bytes) and len(record[k]) == 32
+                for k in ("private_key", "public_key", "peer_public_key"))
+            and all(isinstance(record[k], str) and record[k].strip()
+                    for k in ("identifier", "peer_identifier")))
+
+
+def version():
+    match = re.fullmatch(rb"iphone-control (\d{1,4}\.\d{1,4}\.\d{1,4})", run(BINARY, "--version").strip())
+    return match[1].decode() if match else False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", default="doctor", choices=["doctor", "status", "healthcheck", "version"])
+    mode = parser.parse_args().mode
+    checks = {
+        "version": version,
+        "ffmpeg": lambda: run("ffmpeg", "-version").startswith(b"ffmpeg version"),
+        "tailscale": lambda: json.loads(run("tailscale", "status", "--json"))["BackendState"] == "Running",
+        "pairing_pins": pairing,
+        "service": lambda: run("systemctl", "--user", "is-active", "iphone-control.service").strip() == b"active",
+        "mcp_stdio": mcp,
+    }
+    failed = False
+    for name, check in checks.items():
+        if mode in ("status", "version") and name != ("service" if mode == "status" else "version"):
+            continue
+        try:
+            result = check()
+        except Exception:
+            # This is a redaction boundary. Even parser exceptions can quote credentials.
+            result = False
+        failed |= not result and name != "ffmpeg"
+        if mode != "healthcheck":
+            print(name, (result if name == "version" else "OK") if result else
+                  ("WARN" if name == "ffmpeg" else "FAIL"))
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
